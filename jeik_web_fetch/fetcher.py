@@ -12,6 +12,7 @@ from typing import Optional, Any
 
 from .browser import find_system_browser
 from .converter import html_to_markdown
+from .core.resources import hidden_subprocess_kwargs
 
 def _build_ws_frame(payload_dict: dict) -> bytearray:
     """构建标准 RFC 6455 WebSocket 客户端掩码帧 (支持大于 65535 字节的指令)"""
@@ -114,7 +115,7 @@ def jeik_fetch(
         url
     ]
 
-    process = subprocess.Popen(cmd, stderr=subprocess.DEVNULL)
+    process = subprocess.Popen(cmd, stderr=subprocess.DEVNULL, **hidden_subprocess_kwargs())
     t0 = time.time()
 
     try:

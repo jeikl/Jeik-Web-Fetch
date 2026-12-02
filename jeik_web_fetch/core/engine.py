@@ -23,10 +23,10 @@ from .classifier import ContentQualityClassifier
 from .cookies import CookieHelper, default_cookie_store
 from .browser_mgr import browser_mgr
 from .updater import updater
-from .resources import process_alive as _process_alive
+from .resources import hidden_subprocess_kwargs as _hidden_subprocess_kwargs, process_alive as _process_alive
 from .urls import is_navigable_url, normalize_target_url
 from ..browser import find_system_browser
-from ..transformers.content import ContentTransformer
+from ..transformers.content import ContentTransformer, clean_raw_markdown, is_raw_text_response
 from ..storage.manager import default_storage
 
 # CDP 就绪等待上限(秒)。必须按「墙钟」而不是「重试次数」计时：端口尚未监听时
@@ -153,6 +153,7 @@ def _kill_process_tree(process) -> None:
             subprocess.run(
                 ["taskkill", "/T", "/F", "/PID", str(process.pid)],
                 capture_output=True,
+                **_hidden_subprocess_kwargs(),
             )
         else:
             process.kill()
@@ -216,6 +217,7 @@ def _profile_pids(profile_dir: str) -> List[int]:
                 capture_output=True,
                 text=True,
                 timeout=20,
+                **_hidden_subprocess_kwargs(),
             )
         except Exception:
             return pids
@@ -252,6 +254,7 @@ def _kill_processes(pid_list: List[int]) -> None:
                 subprocess.run(
                     ["taskkill", "/T", "/F", "/PID", str(pid)],
                     capture_output=True,
+                    **_hidden_subprocess_kwargs(),
                 )
             else:
                 os.kill(pid, 9)
@@ -490,7 +493,7 @@ class ScrapeEngine:
                 f"--remote-debugging-port={self.port}",
                 f"--user-data-dir={user_data_dir}",
             ] + self._cache_flags() + dns_args + ["about:blank"]
-            self.process = subprocess.Popen(cmd, stderr=subprocess.DEVNULL)
+            self.process = subprocess.Popen(cmd, stderr=subprocess.DEVNULL, **_hidden_subprocess_kwargs())
             if self.tmp_dir:
                 _register_live_profile(self.tmp_dir, self.process)
 
@@ -642,7 +645,29 @@ class ScrapeEngine:
 
             async with httpx.AsyncClient(follow_redirects=True, timeout=6.0, verify=False) as client:
                 res = await client.get(options.url, headers=headers)
-                
+                content_type = res.headers.get("content-type", "")
+
+                # 原生 Markdown / 纯文本直通：绝不经过 HTML 清洗与空格压缩
+                if res.status_code == 200 and is_raw_text_response(content_type, options.url, res.text):
+                    media_type = content_type.split(";", 1)[0].strip().lower()
+                    is_md = media_type in ("text/markdown", "text/x-markdown") or options.url.split("?")[0].split("#")[0].lower().endswith((".md", ".mdx"))
+                    raw_out = clean_raw_markdown(res.text) if is_md else res.text.strip()
+                    saved = {}
+                    if options.save_to_file:
+                        if OutputFormat.MARKDOWN in options.formats:
+                            saved["markdown"] = default_storage.save_content(options.url, raw_out, "md", options.output_dir)
+                        if OutputFormat.TEXT in options.formats:
+                            saved["text"] = default_storage.save_content(options.url, res.text, "txt", options.output_dir)
+                    return ScrapeResult(
+                        success=True,
+                        url=options.url,
+                        markdown=raw_out if OutputFormat.MARKDOWN in options.formats else None,
+                        text=res.text if OutputFormat.TEXT in options.formats else None,
+                        metadata={"content_type": content_type},
+                        saved_files=saved,
+                        elapsed_seconds=round(time.time() - t0, 2),
+                    )
+
                 # 本质特征裁决
                 is_valid, reason = ContentQualityClassifier.evaluate_html(res.text, res.status_code)
                 if not is_valid:
@@ -1087,13 +1112,26 @@ class ScrapeEngine:
                 dom_extract_js = r"""
                 (async () => {
                     const extractedDrawers = [];
-
-                    // 探索阶段的点击只允许“展开 / 切换”，绝不能真的跳转：
-                    // 合成 click 在 <a> 上依然会触发默认导航，会把 SPA 带到别的路由
-                    // （MiniMax 的文档页就这样被带到了「文生图」），因此统一拦截。
                     const START_URL = location.href;
-                    // 探索点击后若站点自己 router.push 到别的路由（MiniMax 侧边栏就这样），
-                    // history.back() 回原页；恢复不了就停止这类点击，避免整页抽错。
+
+                    // 0. 原生 Markdown / 纯文本直通：Chromium 打开 .md / .txt 时会包一层 <pre>
+                    const docCt = (document.contentType || "").toLowerCase();
+                    if (docCt.includes("markdown") || docCt === "text/plain") {
+                        const soloPre = document.body && document.body.children.length === 1 && document.body.firstElementChild.tagName === "PRE"
+                            ? document.body.firstElementChild
+                            : null;
+                        const rawText = soloPre ? soloPre.textContent : (document.body ? document.body.innerText : "");
+                        if (rawText && !/^\s*(?:<!doctype\s+html|<html\b)/i.test(rawText)) {
+                            return {
+                                raw_text: rawText,
+                                content_type: docCt,
+                                href: location.href,
+                                startHref: START_URL,
+                                drift: ""
+                            };
+                        }
+                    }
+
                     let routeDrift = false;
                     const recoverRoute = async () => {
                         for (let i = 0; i < 2 && location.href !== START_URL; i++) {
@@ -1102,12 +1140,15 @@ class ScrapeEngine:
                         }
                         return location.href === START_URL;
                     };
-                    const safeClick = async (el, settleMs = 40) => {
+                    const safeClick = async (el, settleMs = 40, fullPointer = false) => {
                         if (!el || routeDrift) return false;
-                        // 链接（或链接内部节点）一律不点：preventDefault 挡不住 router.push
                         if (el.tagName === "A" || el.closest("a")) return false;
                         const before = location.href;
                         try {
+                            if (fullPointer) {
+                                el.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+                                el.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true }));
+                            }
                             el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
                         } catch (e) { return false; }
                         await new Promise(r => setTimeout(r, settleMs));
@@ -1116,7 +1157,9 @@ class ScrapeEngine:
                         return false;
                     };
 
-                    // 1. 全容器平滑步进滚动（同时覆盖 window、main 以及所有内部滚动容器，彻底触发异步请求与懒加载）
+                    const chromeSelector = "nav, aside, header, footer, [role='navigation'], [class*='sidebar'], [class*='menu'], [class*='pagination'], [id*='table-of-contents']";
+
+                    // 1. 全容器平滑步进滚动
                     const scrollables = [
                         window,
                         ...Array.from(document.querySelectorAll("main, [class*='content'], [class*='container'], [class*='scroll'], .mdxContent"))
@@ -1135,21 +1178,17 @@ class ScrapeEngine:
                     }
                     await new Promise(r => setTimeout(r, 400));
 
-                    // 2. 递归多轮深度折叠展开 (Recursive Multi-pass Unfolding)
-                    // 彻底展开：原生 details、展开子属性、Body参数、响应参数、aria-expanded="false" 按钮
+                    // 2. 递归多轮深度折叠展开 (details / aria-expanded / 展开按钮)
                     for (let pass = 0; pass < 3; pass++) {
                         document.querySelectorAll("details:not([open])").forEach(d => d.setAttribute("open", "true"));
-                        // 侧边栏的分类头经常同时承担“跳到该分类首页”的职责；
-                        // 这些区域直接不点（导航链接仍会从 DOM 里收集），
-                        // 只展开正文里的折叠项（参数表、FAQ 等）。
-                        const chromeSelector = "nav, aside, header, footer, [role='navigation'], [class*='sidebar'], [class*='menu']";
                         const expanders = Array.from(document.querySelectorAll("[aria-expanded='false']"))
-                            .filter(el => !el.closest(chromeSelector));
+                            .filter(el => !el.closest(chromeSelector) && el.getAttribute("aria-haspopup") !== "listbox");
                         for (const btn of expanders.slice(0, 30)) {
                             if (routeDrift) break;
                             await safeClick(btn);
                         }
-                        const toggles = Array.from(document.querySelectorAll("button, [role='button'], span, div, a")).filter(el => {
+                        const toggles = Array.from(document.querySelectorAll("button, [role='button'], span, div")).filter(el => {
+                            if (el.closest(chromeSelector) || el.closest("a")) return false;
                             const txt = (el.innerText || "").trim();
                             return /^(展开|展开子属性|显示全部|更多|View more|Expand|Show more)$/i.test(txt) && el.children.length <= 1;
                         });
@@ -1161,11 +1200,7 @@ class ScrapeEngine:
                         await new Promise(r => setTimeout(r, 200));
                     }
 
-                    // 3. 侧边栏目录不点击：侧边栏的“分类头”往往兼作跳转按钮，
-                    //    点它会离开当前文档；而目录链接本身（即使折叠）已经从 DOM 里收集了。
-                    await new Promise(r => setTimeout(r, 100));
-
-                    // 4. 扫描并提取通用活动细则/规则抽屉 (抽屉探针)
+                    // 3. 通用规则抽屉探针
                     const ruleLinks = Array.from(document.querySelectorAll("a, button, span")).filter(
                         e => e.innerText && /活动规则|详细细则|规则说明|使用须知/i.test(e.innerText.trim()) && e.innerText.trim().length <= 10
                     );
@@ -1189,155 +1224,417 @@ class ScrapeEngine:
                         } catch(e) {}
                     }
 
-                    // 4. 场景与用例选项卡全量捕获 (基础调用, 流式响应, 函数调用, 联网搜索, 图像输入, 深度思考, 结构化输出...)
-                    const scenarioNames = [
-                        "基础调用", "流式响应", "函数调用", "联网搜索", "图像输入", "音频输入", "视频输入",
-                        "深度思考", "结构化输出", "基础文本对话", "流式输出", "图片理解", "Function Calling"
-                    ];
-                    const scenarioTabs = Array.from(document.querySelectorAll("button, [role='tab'], span, div")).filter(el => {
-                        const txt = (el.innerText || "").trim();
-                        return scenarioNames.includes(txt) && el.children.length === 0;
-                    });
-                    const uniqueScenarios = [];
-                    const seenScenarioNames = new Set();
-                    for (const st of scenarioTabs) {
-                        const txt = st.innerText.trim();
-                        if (!seenScenarioNames.has(txt)) {
-                            seenScenarioNames.add(txt);
-                            uniqueScenarios.push({ name: txt, el: st });
+                    // 4. 通用代码块布局级还原工具 (Monaco / CodeMirror / raw属性 / CSS block行 / <br>)
+                    const detectLang = (el) => {
+                        const nodes = [el, el.querySelector("code")];
+                        let p = el.parentElement;
+                        for (let i = 0; i < 2 && p && !/^(BODY|MAIN|ARTICLE|SECTION)$/.test(p.tagName); i++) {
+                            nodes.push(p);
+                            p = p.parentElement;
                         }
-                    }
+                        for (const node of nodes) {
+                            if (!node) continue;
+                            for (const attr of ["data-jeik-lang", "data-language", "data-lang", "data-code-lang", "data-syntax"]) {
+                                const v = (node.getAttribute(attr) || "").trim();
+                                if (v && !/^(null|none|undefined)$/i.test(v)) return v;
+                            }
+                            if ((node.tagName === "PRE" || node.tagName === "CODE") && node.getAttribute("lang")) {
+                                return node.getAttribute("lang").trim();
+                            }
+                            const cls = typeof node.className === "string" ? node.className : "";
+                            for (const tok of cls.split(/\s+/)) {
+                                const m = tok.match(/^(?:language|lang|highlight|brush)-([\w#+.-]+)$/i);
+                                if (m && !/^(null|none|undefined)$/i.test(m[1])) return m[1];
+                            }
+                        }
+                        return "";
+                    };
 
-                    const harvestedScenarios = [];
-                    if (uniqueScenarios.length > 0) {
-                        for (const sc of uniqueScenarios.slice(0, 8)) {
+                    const decodeRawAttr = (val) => {
+                        if (!val) return "";
+                        let s = val;
+                        if (/%[0-9A-Fa-f]{2}/.test(s)) {
+                            try { s = decodeURIComponent(s); } catch (e) {}
+                        }
+                        return s;
+                    };
+
+                    const markBlockLines = (scope) => {
+                        if (!scope) return;
+                        scope.querySelectorAll("pre *").forEach(el => {
                             try {
-                                await safeClick(sc.el, 120);
-                                await new Promise(r => setTimeout(r, 200));
-                            } catch(e) {}
-                            const pres = Array.from(document.querySelectorAll("pre")).map(p => p.innerText.trim()).filter(s => s.length > 10);
-                            const reqCode = pres.find(c => c.includes("curl ") || c.includes("curl\n") || c.includes("--location") || c.includes("--header") || c.includes("requests.") || c.includes("axios.") || c.includes("http.Client") || c.includes("OkHttpClient")) ||
-                                            pres.find(c => c.split("\n").length >= 3 && (c.includes("POST") || c.includes("GET"))) ||
-                                            pres[0] || "";
-                            const resJson = pres.find(c => c !== reqCode && (c.startsWith("{") || c.startsWith("[") || c.includes("\"id\":") || c.includes("\"choices\":"))) || (pres.length > 1 ? pres[1] : "");
-                            harvestedScenarios.push({
-                                scenario: sc.name,
-                                requestCode: reqCode,
-                                responseJson: resJson
+                                const disp = getComputedStyle(el).display;
+                                if (disp === "block" || disp === "flex" || disp === "grid" || disp === "list-item" || disp === "table-row") {
+                                    el.setAttribute("data-jeik-block", "1");
+                                }
+                            } catch (e) {}
+                        });
+                    };
+
+                    const extractPreText = (pre) => {
+                        const visibleCmp = (pre.innerText || pre.textContent || "").replace(/\s+/g, "");
+                        for (const holder of [pre, pre.parentElement]) {
+                            if (!holder) continue;
+                            for (const attr of ["raw", "data-raw", "data-code", "data-clipboard-text"]) {
+                                const rawAttr = holder.getAttribute(attr);
+                                if (rawAttr) {
+                                    const decoded = decodeRawAttr(rawAttr);
+                                    const dCmp = decoded.replace(/\s+/g, "");
+                                    if (dCmp.length >= 4 && (!visibleCmp || dCmp.slice(0, 16) === visibleCmp.slice(0, 16))) {
+                                        return decoded.replace(/\u00a0/g, " ");
+                                    }
+                                }
+                            }
+                        }
+                        const clone = pre.cloneNode(true);
+                        // 标记真实 DOM 上计算样式为块级的元素，避免 clone 后丢失样式语义
+                        const liveEls = Array.from(pre.querySelectorAll("*"));
+                        const cloneEls = Array.from(clone.querySelectorAll("*"));
+                        liveEls.forEach((liveEl, idx) => {
+                            const cEl = cloneEls[idx];
+                            if (!cEl) return;
+                            if (liveEl.getAttribute("data-jeik-block") === "1") {
+                                cEl.setAttribute("data-jeik-block", "1");
+                                return;
+                            }
+                            try {
+                                const disp = getComputedStyle(liveEl).display;
+                                if (disp === "block" || disp === "flex" || disp === "grid" || disp === "list-item" || disp === "table-row") {
+                                    cEl.setAttribute("data-jeik-block", "1");
+                                }
+                            } catch (e) {}
+                        });
+                        clone.querySelectorAll("button, [role='button'], [data-line-number], [class*='lineno'], [class*='line-no'], [class*='line-number'], [class*='gutter'], [class*='copy-'], [class*='toolbar']").forEach(n => n.remove());
+                        clone.querySelectorAll("br").forEach(br => br.replaceWith(document.createTextNode("\n")));
+                        const lineSelector = ".line, [class*='token-line'], [class*='code-line'], [class*='codeline'], [class*='shiki-line'], [class*='prism-line'], [class*='ec-line'], [class*='cm-line'], [class*='view-line'], [data-jeik-block='1']";
+                        const lineNodes = Array.from(clone.querySelectorAll(lineSelector)).filter(n => {
+                            if (n.tagName === "CODE" && n.parentElement === clone && clone.children.length === 1) return false;
+                            return !n.querySelector(lineSelector);
+                        });
+                        if (lineNodes.length >= 2) {
+                            return lineNodes.map(n => (n.textContent || "").replace(/\u00a0/g, " ").replace(/[\r\n]+$/g, "")).join("\n");
+                        }
+                        return (clone.textContent || "").replace(/\u00a0/g, " ");
+                    };
+
+                    const normalizeCodeBlocks = (scope) => {
+                        if (!scope) return;
+                        if (scope === document && window.monaco && window.monaco.editor) {
+                            const models = window.monaco.editor.getModels();
+                            document.querySelectorAll(".monaco-editor").forEach((ed, idx) => {
+                                const model = models[idx] || (models.length === 1 ? models[0] : null);
+                                if (model) {
+                                    const pre = document.createElement("pre");
+                                    const code = document.createElement("code");
+                                    const lang = typeof model.getLanguageId === "function" ? model.getLanguageId() : "";
+                                    if (lang) code.className = "language-" + lang;
+                                    code.textContent = model.getValue();
+                                    pre.appendChild(code);
+                                    ed.replaceWith(pre);
+                                }
                             });
                         }
-                        // 重置回首个场景
-                        try {
-                            await safeClick(uniqueScenarios[0].el, 60);
-                            await new Promise(r => setTimeout(r, 100));
-                        } catch(e) {}
-                    }
-
-                    // 5. 多语言代码 Tab 遍历与全量采集 (cURL, Python, Go, Node.js, Java 等)
-                    // 各文档站的标签文案差异很大（"Python SDK" / "Node.js" / "cURL"），
-                    // 先归一成规范语言名再匹配，否则整套代码示例会被静默丢弃。
-                    const langAliases = {
-                        "curl": "cURL", "shell": "Shell", "bash": "Bash",
-                        "python": "Python", "python sdk": "Python", "python3": "Python",
-                        "go": "Go", "golang": "Go", "go sdk": "Go",
-                        "node.js": "Node.js", "nodejs": "Node.js", "node sdk": "Node.js",
-                        "java": "Java", "java sdk": "Java", "php": "PHP", "ruby": "Ruby",
-                        "c#": "C#", "csharp": "C#", "javascript": "JavaScript",
-                        "typescript": "TypeScript", "rust": "Rust"
-                    };
-                    const langCodeSamples = [];
-                    // 不依赖某一家框架的类名：ARIA tab、Docusaurus .tabs__item、OpenAPI 代码项、
-                    // 普通 button 都先收集，再用语言别名过滤，避免把导航按钮误当代码 tab。
-                    const codeTabs = Array.from(document.querySelectorAll(
-                        "[role='tab'], [aria-selected], [aria-controls], .tabs__item, [class*='tabs__item'], " +
-                        "[class*='tab-item'], [class*='tabItem'], [class*='code-tab'], [class*='codeTab'], " +
-                        "[class*='code-item'], [class*='codeItem'], [class*='openapi-tabs'], button"
-                    )).filter(t => {
-                        const txt = (t.innerText || "").trim().toLowerCase().replace(/\s+/g, " ");
-                        return Object.prototype.hasOwnProperty.call(langAliases, txt);
-                    });
-                    const seenLangs = new Set();
-                    const seenCode = new Set();
-                    for (const t of codeTabs) {
-                        const lang = langAliases[(t.innerText || "").trim().toLowerCase().replace(/\s+/g, " ")];
-                        if (seenLangs.has(lang)) continue;
-                        seenLangs.add(lang);
-                        try {
-                            await safeClick(t, 150);
-                            await new Promise(r => setTimeout(r, 250));
-                            // 只在该 Tab 自己的容器里找**当前可见**的代码块：
-                            // 1) 不能取整页最后一个 pre（会错贴语言）；
-                            // 2) 不能依赖固定的 panel 类名（Docusaurus / Mintlify / 自研组件各不相同）。
-                            const listEl = t.closest("[role='tablist'], .tabs, [class*='tabs'], [class*='tab-list']");
-                            const rootEl = listEl ? (listEl.parentElement || listEl) : (t.parentElement || t);
-                            const visiblePres = (scope) => Array.from(scope.querySelectorAll("pre"))
-                                .filter(p => {
-                                    const r = p.getBoundingClientRect();
-                                    return r.width > 0 && r.height > 0;
-                                })
-                                .map(p => (p.innerText || "").trim())
-                                .filter(c => c.length > 10);
-                            let pres = visiblePres(rootEl);
-                            if (pres.length === 0) {
-                                // 面板被放在 tab 容器外时，退到最近的 section/article
-                                const section = t.closest("section, article, main");
-                                if (section) pres = visiblePres(section);
-                            }
-                            const code = pres.sort((a, b) => b.length - a.length)[0] || "";
-                            // 内容没变说明点击没切换成功，宁可不收也不能贴错语言
-                            if (code && !seenCode.has(code)) {
-                                seenCode.add(code);
-                                langCodeSamples.push({ language: lang, code });
-                            }
-                        } catch(e) {}
-                    }
-                    if (codeTabs.length > 0) {
-                        try {
-                            await safeClick(codeTabs[0], 60);
-                            await new Promise(r => setTimeout(r, 100));
-                        } catch(e) {}
-                    }
-
-                    // 6. 遍历对象分支与变体 Tab (OneOf / AnyOf: 如 Developer message, System message, User message...)
-                    const variantTabs = Array.from(document.querySelectorAll("button, [role='tab'], span")).filter(el => {
-                        const txt = (el.innerText || "").trim();
-                        return /^(Developer message|System message|User message|Assistant message|Tool message|Text content|Array of content parts)/i.test(txt) && el.children.length === 0;
-                    });
-                    for (const vt of variantTabs.slice(0, 10)) {
-                        try {
-                            await safeClick(vt, 80);
-                            await new Promise(r => setTimeout(r, 150));
-                        } catch(e) {}
-                    }
-
-                    // 7. Monaco Editor 内存模型还原 (杜绝长代码截断)
-                    if (window.monaco && window.monaco.editor) {
-                        const models = window.monaco.editor.getModels();
-                        const editors = document.querySelectorAll(".monaco-editor");
-                        editors.forEach((ed, idx) => {
-                            const model = models[idx] || (models.length === 1 ? models[0] : null);
-                            if (model) {
+                        scope.querySelectorAll(".CodeMirror").forEach(cm => {
+                            if (cm.CodeMirror) {
                                 const pre = document.createElement("pre");
                                 const code = document.createElement("code");
-                                code.textContent = model.getValue();
+                                code.textContent = cm.CodeMirror.getValue();
                                 pre.appendChild(code);
-                                ed.replaceWith(pre);
+                                cm.replaceWith(pre);
                             }
                         });
-                    }
-
-                    // 8. CodeMirror 还原
-                    document.querySelectorAll(".CodeMirror").forEach(cm => {
-                        if (cm.CodeMirror) {
-                            const pre = document.createElement("pre");
+                        scope.querySelectorAll("pre").forEach(pre => {
+                            const lang = detectLang(pre);
+                            const text = extractPreText(pre);
+                            if (!text || !text.trim()) return;
                             const code = document.createElement("code");
-                            code.textContent = cm.CodeMirror.getValue();
+                            if (lang) {
+                                pre.setAttribute("data-jeik-lang", lang);
+                                code.className = "language-" + lang;
+                            }
+                            code.textContent = text;
+                            pre.innerHTML = "";
                             pre.appendChild(code);
-                            cm.replaceWith(pre);
+                        });
+                    };
+
+                    // 5. 选择主体容器（优先收敛到实质性的 <article>，否则 <main>）
+                    const pickMain = () => {
+                        const scoreEl = (el) => {
+                            const rect = el.getBoundingClientRect();
+                            const style = getComputedStyle(el);
+                            const visible = rect.width > 0 && rect.height > 0 &&
+                                style.visibility !== "hidden" && style.display !== "none";
+                            if (!visible) return 0;
+                            return rect.width * rect.height + (el.innerText || "").length * 50;
+                        };
+                        const articles = Array.from(document.querySelectorAll("article, [role='article']"));
+                        const mains = Array.from(document.querySelectorAll("main, [role='main']"));
+                        const bestArticle = articles.sort((a, b) => scoreEl(b) - scoreEl(a))[0] || null;
+                        const bestMain = mains.sort((a, b) => scoreEl(b) - scoreEl(a))[0] || null;
+                        if (bestArticle && scoreEl(bestArticle) > 0) {
+                            const aLen = (bestArticle.innerText || "").trim().length;
+                            const mLen = bestMain ? (bestMain.innerText || "").trim().length : 0;
+                            if (!bestMain || aLen >= Math.max(200, Math.floor(mLen * 0.35))) {
+                                return bestArticle;
+                            }
+                        }
+                        if (bestMain && scoreEl(bestMain) > 0) return bestMain;
+                        return document.body;
+                    };
+                    const mainEl = pickMain();
+
+                    // 6. 两阶段多 Tab / 分段 / 下拉切换器原地展开（不硬编码语言或域名）
+                    // 阶段 A: 零点击展开 DOM 中已存在的隐藏 TabPanel（Docusaurus / Radix / VitePress 等）
+                    Array.from(mainEl.querySelectorAll("[role='tablist']")).forEach(tablist => {
+                        if (tablist.closest(chromeSelector)) return;
+                        const tabs = Array.from(tablist.querySelectorAll("[role='tab']"));
+                        if (tabs.length < 2) return;
+                        const scope = tablist.parentElement || mainEl;
+                        const fallbackPanels = Array.from(scope.querySelectorAll("[role='tabpanel']")).filter(p => !p.closest("[role='tablist']"));
+                        tabs.forEach((tab, idx) => {
+                            const label = (tab.innerText || "").trim();
+                            const ctrlId = tab.getAttribute("aria-controls");
+                            const panel = ctrlId ? document.getElementById(ctrlId) : fallbackPanels[idx];
+                            if (!panel) return;
+                            const isHidden = panel.hasAttribute("hidden") || getComputedStyle(panel).display === "none" || panel.getAttribute("data-state") === "inactive";
+                            if (isHidden && ((panel.textContent || "").trim().length > 0 || panel.querySelector("pre"))) {
+                                panel.removeAttribute("hidden");
+                                panel.style.display = "block";
+                                panel.classList.add("jeik-tab-panel");
+                                if (label && !panel.querySelector("[data-jeik-tab-heading]")) {
+                                    const h = document.createElement("h4");
+                                    h.setAttribute("data-jeik-tab-heading", "1");
+                                    h.textContent = label;
+                                    panel.prepend(h);
+                                }
+                            }
+                        });
+                    });
+                    // VitePress .vp-code-group 隐藏面板直接展开
+                    Array.from(mainEl.querySelectorAll(".vp-code-group")).forEach(grp => {
+                        const labels = Array.from(grp.querySelectorAll(".tabs label")).map(l => (l.innerText || "").trim());
+                        const blocks = Array.from(grp.querySelectorAll(".blocks > div"));
+                        blocks.forEach((blk, idx) => {
+                            if (getComputedStyle(blk).display === "none") {
+                                blk.style.display = "block";
+                                blk.classList.add("jeik-tab-panel");
+                                if (labels[idx]) {
+                                    const h = document.createElement("h4");
+                                    h.setAttribute("data-jeik-tab-heading", "1");
+                                    h.textContent = labels[idx];
+                                    blk.prepend(h);
+                                }
+                            }
+                        });
+                    });
+
+                    // 阶段 B: 对条件挂载的交互切换器（含 Select 下拉 + Segmented/Tab 组合）进行原地快照采集
+                    const getGroupOptions = (groupEl) => {
+                        const raw = Array.from(groupEl.querySelectorAll(
+                            "[role='tab'], [role='radio'], .ant-segmented-item, .tabs__item, [class*='tabs__item'], [class*='tab-item'], [class*='tabItem'], button"
+                        )).filter(el => !el.closest("a") && el.tagName !== "A");
+                        const seen = new Set();
+                        const opts = [];
+                        for (const el of raw) {
+                            const txt = (el.innerText || "").trim().replace(/\s+/g, " ");
+                            if (!txt || txt.length > 48 || seen.has(txt)) continue;
+                            seen.add(txt);
+                            opts.push({ label: txt, el });
+                        }
+                        return opts;
+                    };
+
+                    const findSwitcherWrapper = (el) => {
+                        const special = el.closest("[data-mimo-island], [class*='code-group'], [class*='tabs-container'], [class*='openapi-tabs']");
+                        if (special && mainEl.contains(special)) return special;
+                        let cur = el.parentElement;
+                        for (let i = 0; i < 4 && cur && cur !== mainEl && cur !== document.body; i++) {
+                            if (cur.querySelector("pre") || cur.querySelector("[role='tabpanel']")) {
+                                // 防止范围扩大到包含多个独立 H2 章节的大容器
+                                if (cur.querySelectorAll("h1, h2").length <= 1) return cur;
+                            }
+                            cur = cur.parentElement;
+                        }
+                        return el.parentElement || mainEl;
+                    };
+
+                    const controls = [];
+                    const seenCtrlEls = new Set();
+                    // 收集 Tab / Segmented / Radio 控件组
+                    Array.from(mainEl.querySelectorAll(
+                        "[role='tablist'], [role='radiogroup'], .ant-segmented, [class*='segmented'], .tabs, [class*='tab-list'], [class*='tabs__']"
+                    )).forEach(grp => {
+                        if (grp.closest(chromeSelector) || grp.closest(".jeik-tab-variants")) return;
+                        if (Array.from(seenCtrlEls).some(s => s.contains(grp) || grp.contains(s))) return;
+                        const opts = getGroupOptions(grp);
+                        if (opts.length >= 2 && opts.length <= 12) {
+                            seenCtrlEls.add(grp);
+                            controls.push({ kind: "tabs", el: grp, opts, wrapper: findSwitcherWrapper(grp) });
+                        }
+                    });
+                    // 收集嵌入代码/示例切换区内的下拉 Select / Combobox（例如 MiMo 协议下拉框）
+                    Array.from(mainEl.querySelectorAll("select, [role='combobox'], [aria-haspopup='listbox'], .ant-select-selector")).forEach(sel => {
+                        if (sel.closest(chromeSelector)) return;
+                        const wrapper = findSwitcherWrapper(sel);
+                        if (!wrapper || !wrapper.querySelector("pre")) return;
+                        if (sel.tagName === "SELECT") {
+                            const opts = Array.from(sel.options).map(o => ({ label: (o.textContent || "").trim(), value: o.value })).filter(o => o.label);
+                            if (opts.length >= 2 && opts.length <= 10) {
+                                controls.push({ kind: "native-select", el: sel, opts, wrapper });
+                            }
+                        } else {
+                            controls.push({ kind: "combobox", el: sel, opts: null, wrapper });
                         }
                     });
 
-                    // 8.5 支持 Ant Design Tree / 钉钉及阿里系文档树结构 (DingTalk, Alibaba, etc.)
+                    // 将共享同一 wrapper 的控件聚合成 1D 或 2D 切换簇
+                    const clusters = [];
+                    for (const ctrl of controls) {
+                        const existing = clusters.find(c => c.wrapper === ctrl.wrapper);
+                        if (existing) existing.dims.push(ctrl);
+                        else clusters.push({ wrapper: ctrl.wrapper, dims: [ctrl] });
+                    }
+
+                    const resolveComboboxOpts = async (ctrl) => {
+                        if (ctrl.opts) return ctrl.opts;
+                        const currentLabel = (ctrl.el.innerText || "").trim().replace(/\s+/g, " ");
+                        await safeClick(ctrl.el, 150, true);
+                        await new Promise(r => setTimeout(r, 150));
+                        const popups = Array.from(document.querySelectorAll("[role='listbox'], .ant-select-dropdown:not(.ant-select-dropdown-hidden)"))
+                            .filter(p => getComputedStyle(p).display !== "none");
+                        const optEls = popups.flatMap(p => Array.from(p.querySelectorAll("[role='option'], .ant-select-item-option")));
+                        const seen = new Set();
+                        const labels = [];
+                        for (const o of optEls) {
+                            const t = (o.innerText || "").trim().replace(/\s+/g, " ");
+                            if (t && t.length <= 64 && !seen.has(t)) {
+                                seen.add(t);
+                                labels.push(t);
+                            }
+                        }
+                        // 关掉弹层
+                        await safeClick(ctrl.el, 80, true);
+                        ctrl.initialLabel = currentLabel;
+                        ctrl.opts = labels.map(label => ({ label }));
+                        return ctrl.opts;
+                    };
+
+                    const applyControlOption = async (ctrl, opt) => {
+                        if (ctrl.kind === "tabs") {
+                            await safeClick(opt.el, 140, true);
+                        } else if (ctrl.kind === "native-select") {
+                            ctrl.el.value = opt.value;
+                            ctrl.el.dispatchEvent(new Event("change", { bubbles: true }));
+                            await new Promise(r => setTimeout(r, 140));
+                        } else if (ctrl.kind === "combobox") {
+                            await safeClick(ctrl.el, 140, true);
+                            await new Promise(r => setTimeout(r, 120));
+                            const popups = Array.from(document.querySelectorAll("[role='listbox'], .ant-select-dropdown:not(.ant-select-dropdown-hidden)"))
+                                .filter(p => getComputedStyle(p).display !== "none");
+                            const optEls = popups.flatMap(p => Array.from(p.querySelectorAll("[role='option'], .ant-select-item-option")));
+                            const target = optEls.find(o => (o.innerText || "").trim().replace(/\s+/g, " ") === opt.label);
+                            if (target) await safeClick(target, 160, true);
+                        }
+                    };
+
+                    const snapshotWrapperContent = (wrapper, dimEls) => {
+                        markBlockLines(wrapper);
+                        const clone = wrapper.cloneNode(true);
+                        // 去除克隆体中的控件栏与历史变体容器，只保留实际呈现的代码/面板内容
+                        clone.querySelectorAll(".jeik-tab-variants").forEach(n => n.remove());
+                        dimEls.forEach(d => {
+                            const selectorTag = d.tagName;
+                            if (d.id) clone.querySelectorAll("#" + CSS.escape(d.id)).forEach(n => n.remove());
+                            else {
+                                const txtKey = (d.innerText || "").trim();
+                                Array.from(clone.querySelectorAll(selectorTag)).forEach(c => {
+                                    if ((c.innerText || "").trim() === txtKey) c.remove();
+                                });
+                            }
+                        });
+                        normalizeCodeBlocks(clone);
+                        const pres = Array.from(clone.querySelectorAll("pre")).map(p => (p.textContent || "").trim()).filter(Boolean);
+                        const sig = pres.length > 0 ? pres.join("\n---\n") : (clone.textContent || "").trim();
+                        return { sig, html: clone.innerHTML };
+                    };
+
+                    for (const cluster of clusters.slice(0, 12)) {
+                        if (routeDrift) break;
+                        const { wrapper, dims } = cluster;
+                        if (!wrapper) continue;
+                        for (const d of dims) {
+                            if (d.kind === "combobox") await resolveComboboxOpts(d);
+                        }
+                        const activeDims = dims.filter(d => d.opts && d.opts.length >= 2).slice(0, 2);
+                        if (activeDims.length === 0) continue;
+
+                        const dimEls = activeDims.map(d => d.el);
+                        const initialSnap = snapshotWrapperContent(wrapper, dimEls);
+                        const seenSigs = new Set(initialSnap.sig ? [initialSnap.sig] : []);
+                        const variants = [];
+
+                        const combos = [];
+                        if (activeDims.length === 1) {
+                            for (const o0 of activeDims[0].opts.slice(0, 8)) {
+                                combos.push({ label: o0.label, picks: [o0] });
+                            }
+                        } else {
+                            for (const o0 of activeDims[0].opts.slice(0, 4)) {
+                                for (const o1 of activeDims[1].opts.slice(0, 4)) {
+                                    combos.push({ label: `${o0.label} / ${o1.label}`, picks: [o0, o1] });
+                                    if (combos.length >= 12) break;
+                                }
+                                if (combos.length >= 12) break;
+                            }
+                        }
+
+                        for (const combo of combos) {
+                            if (routeDrift) break;
+                            for (let di = 0; di < activeDims.length; di++) {
+                                await applyControlOption(activeDims[di], combo.picks[di]);
+                            }
+                            await new Promise(r => setTimeout(r, 150));
+                            const snap = snapshotWrapperContent(wrapper, dimEls);
+                            if (snap.sig && snap.sig.length > 10 && !seenSigs.has(snap.sig)) {
+                                seenSigs.add(snap.sig);
+                                variants.push({ label: combo.label, html: snap.html });
+                            }
+                        }
+
+                        // 恢复到首选项，再把采集到的变体就地挂载回原位置下方
+                        for (let di = 0; di < activeDims.length; di++) {
+                            const d = activeDims[di];
+                            if (d.kind === "combobox" && d.initialLabel) {
+                                const initOpt = d.opts.find(o => o.label === d.initialLabel) || d.opts[0];
+                                await applyControlOption(d, initOpt);
+                            } else {
+                                await applyControlOption(d, d.opts[0]);
+                            }
+                        }
+
+                        if (variants.length > 0) {
+                            const box = document.createElement("div");
+                            box.className = "jeik-tab-variants";
+                            for (const v of variants) {
+                                const sec = document.createElement("div");
+                                sec.className = "jeik-tab-panel";
+                                const h = document.createElement("h4");
+                                h.textContent = v.label;
+                                const body = document.createElement("div");
+                                body.innerHTML = v.html;
+                                sec.appendChild(h);
+                                sec.appendChild(body);
+                                box.appendChild(sec);
+                            }
+                            wrapper.appendChild(box);
+                        }
+                    }
+
+                    // 7. 最终对正文容器内全部代码块做一次无损换行与缩进还原
+                    normalizeCodeBlocks(mainEl);
+
+                    // 8. 支持 Ant Design Tree / 钉钉及阿里系文档树结构
                     const antTree = document.querySelector(".ant-tree, [class*='treeMenu'], [class*='layout-sider']");
                     if (antTree) {
                         const treeNodes = Array.from(antTree.querySelectorAll(".ant-tree-treenode"));
@@ -1360,7 +1657,7 @@ class ScrapeEngine:
                         }
                     }
 
-                    // 9. 通用侧边栏精确定位 (包含 Mintlify, Docusaurus, Ark, MiMo, VitePress, DingTalk 几何/类名双模探测)
+                    // 9. 通用侧边栏精确定位
                     let asideEl = null;
                     const asideCandidates = Array.from(document.querySelectorAll("aside, [class*='layout-sider'], [class*='treeMenu'], .ant-tree, nav[class*='sticky'], [class*='sidebar'], [class*='docSidebar'], nav[aria-label*='sidebar' i], nav[class*='menu']"));
                     asideEl = asideCandidates.find(el => el.querySelectorAll("a").length >= 2);
@@ -1377,7 +1674,7 @@ class ScrapeEngine:
                     // 10. 捕获底部分页导航 (Previous / Next)
                     const paginationEl = document.querySelector(".pagination-nav, nav[aria-label*='pagination' i], nav[aria-label*='Pages' i], [class*='pagination']");
 
-                    // 11. 全站联系方式与社区支持探测 (Contacts & Community Support)
+                    // 11. 全站联系方式与社区支持探测
                     const contactsData = [];
                     const seenContactHrefs = new Set();
                     const contactKeywords = /联系|contact|support|email|mail|discord|github|twitter|wechat|微信|telegram|反馈|feedback/i;
@@ -1395,7 +1692,7 @@ class ScrapeEngine:
                     const footerEl = document.querySelector("footer, [class*='footer']");
                     const footerText = footerEl ? footerEl.innerText.trim() : "";
 
-                    // 12. 顶栏菜单与全局导航 (Header Navigation - 包含顶栏下拉与二级Sub-nav)
+                    // 12. 顶栏菜单与全局导航
                     const headerLinks = [];
                     const seenNavHrefs = new Set();
                     Array.from(document.querySelectorAll("header a, nav a, [class*='navbar'] a, [class*='nav-tab'] a, [class*='header'] a, a")).forEach(a => {
@@ -1409,26 +1706,6 @@ class ScrapeEngine:
                         }
                     });
 
-                    // 通用“可见主体”选择：SPA 常把旧路由的 <main> 留在 DOM 里，
-                    // 直接 querySelector("main") 会抽到隐藏的上一页（MiniMax 就抽成了
-                    // 「文生图」）。按可见面积 + 文本量打分，隐藏节点得 0 分。
-                    const pickMain = () => {
-                        const candidates = Array.from(document.querySelectorAll("main, [role='main'], article"));
-                        let best = null;
-                        let bestScore = -1;
-                        for (const el of candidates) {
-                            const rect = el.getBoundingClientRect();
-                            const style = getComputedStyle(el);
-                            const visible = rect.width > 0 && rect.height > 0 &&
-                                style.visibility !== "hidden" && style.display !== "none";
-                            const score = (visible ? rect.width * rect.height : 0) +
-                                (el.innerText || "").length * 50;
-                            if (score > bestScore) { bestScore = score; best = el; }
-                        }
-                        return best || document.body;
-                    };
-                    const mainEl = pickMain();
-
                     return {
                         href: location.href,
                         startHref: START_URL,
@@ -1437,8 +1714,8 @@ class ScrapeEngine:
                         drawers: extractedDrawers.join("\n\n"),
                         sidebar: asideEl ? asideEl.outerHTML : "",
                         pagination: paginationEl ? paginationEl.outerHTML : "",
-                        code_samples: langCodeSamples,
-                        scenarios: harvestedScenarios,
+                        code_samples: [],
+                        scenarios: [],
                         contacts: contactsData,
                         footer_text: footerText,
                         header_links: headerLinks
@@ -1449,6 +1726,8 @@ class ScrapeEngine:
 
                 # 接收完整响应
                 raw_html = ""
+                raw_text_passthrough = None
+                raw_content_type = ""
                 drawers_text = ""
                 sidebar_html = ""
                 pagination_html = ""
@@ -1463,6 +1742,8 @@ class ScrapeEngine:
                     if msg.get("id") == 1:
                         val = msg.get("result", {}).get("result", {}).get("value", {})
                         if isinstance(val, dict):
+                            raw_text_passthrough = val.get("raw_text")
+                            raw_content_type = val.get("content_type", "")
                             raw_html = val.get("html", "")
                             final_href = val.get("href") or ""
                             start_href = val.get("startHref") or ""
@@ -1489,6 +1770,33 @@ class ScrapeEngine:
                         f"可重试，或使用 `jeik open <URL>` + `jeik fetch --active-tab`。"
                     ),
                     elapsed_seconds=round(time.time() - t0, 2)
+                )
+
+            # 无头模式下命中原生 Markdown / 纯文本响应：直接按原样直通保存，避免包进外层 ```
+            if raw_text_passthrough is not None:
+                is_md = "markdown" in raw_content_type or options.url.split("?")[0].split("#")[0].lower().endswith((".md", ".mdx"))
+                md_out = clean_raw_markdown(raw_text_passthrough) if is_md else raw_text_passthrough.strip()
+                if not md_out:
+                    return ScrapeResult(
+                        success=False,
+                        url=options.url,
+                        error=navigation_failure_message(options.url, nav_error),
+                        elapsed_seconds=round(time.time() - t0, 2),
+                    )
+                saved = {}
+                if options.save_to_file:
+                    if OutputFormat.MARKDOWN in options.formats:
+                        saved["markdown"] = default_storage.save_content(options.url, md_out, "md", options.output_dir)
+                    if OutputFormat.TEXT in options.formats:
+                        saved["text"] = default_storage.save_content(options.url, raw_text_passthrough, "txt", options.output_dir)
+                return ScrapeResult(
+                    success=True,
+                    url=options.url,
+                    markdown=md_out if OutputFormat.MARKDOWN in options.formats else None,
+                    text=raw_text_passthrough if OutputFormat.TEXT in options.formats else None,
+                    metadata={"content_type": raw_content_type, "final_url": final_href or options.url},
+                    saved_files=saved,
+                    elapsed_seconds=round(time.time() - t0, 2),
                 )
 
             # 多格式转换 (移交给 CPU 密集型多线程池并行处理，完全释放主事件循环)

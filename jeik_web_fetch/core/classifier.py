@@ -38,6 +38,7 @@ class ContentQualityClassifier:
     UNHYDRATED_COMPONENT_PATTERNS = [
         r'class=[\"\'][^\"\']*(?:panel|code|editor|preview|tab|container|skeleton|wrapper)[^\"\']*[\"\'][^>]*>\s*<(?:div|span|p)[^>]*>\s*(?:loading\.{0,3}|加载中\.{0,3})\s*</(?:div|span|p)>\s*</div>',
         r'<(?:div|section)[^>]*\baria-busy=["\']true["\']',
+        r'<(?:div|span|p)[^>]*>\s*(?:Loading\.\.\.|加载中\.\.\.|正在加载\.\.\.)\s*</(?:div|span|p)>',
     ]
 
     @classmethod

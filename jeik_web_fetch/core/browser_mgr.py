@@ -9,6 +9,7 @@ from typing import Optional, List, Dict, Any, Tuple
 from pathlib import Path
 
 from ..browser import find_system_browser
+from .resources import hidden_subprocess_kwargs
 
 COMMON_DEBUG_PORTS = [9222, 9223, 9224, 9527, 9876, 5003]
 
@@ -42,7 +43,7 @@ class BrowserManager:
             if sys.platform == "win32":
                 # 使用 wmic 或 PowerShell 查询命令行
                 cmd = ["powershell", "-NoProfile", "-Command", "Get-CimInstance Win32_Process -Filter \"Name like '%chrome%' or Name like '%edge%' or Name like '%brave%'\" | Select-Object -ExpandProperty CommandLine"]
-                res = subprocess.run(cmd, capture_output=True, text=True, timeout=3)
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=3, **hidden_subprocess_kwargs())
                 if res.returncode == 0:
                     matches = re.findall(r"--remote-debugging-port=(\d+)", res.stdout)
                     for m in matches:

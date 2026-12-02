@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.4.0] - 2026-12-02
+
+### Added
+- **Shared-slot multi-lease & cold-boot coalescing (`daemon_client.py`)**: each browser pool slot now supports up to `JEIK_SLOT_CONCURRENCY` (default `4`) concurrent isolated `BrowserContext` leases instead of 1:1 exclusive locking, and concurrent cold starts wait for the `anchor` slot (`8863`) instead of racing to launch multiple Chrome instances. Verified with 4 concurrent independent `jeik fetch --common` processes: cold wall-clock dropped from `37.04s` (4 Chrome instances) to `28.87s` (1 Chrome instance), and warm concurrent wall-clock dropped to `14.56s` (~2.54x faster).
+- **2D interactive switcher & hidden tab-panel extraction**: reveals hidden `[role="tabpanel"]` / `.vp-code-group` panels in place and traverses interactive tab/segmented/radio/`<select>`/`[role="combobox"]` combinations in place inside their container.
+- **Universal code language metadata & conservative system-language inference**: reads `language-*` / `lang-*` / `highlight-*` / `brush-*` / `data-language` / `data-lang` / `data-code-lang` and normalizes aliases (`c#`→`csharp`, `c++`→`cpp`, etc.), plus conservative inference for `rust`, `c`, `cpp`, `csharp`, `typescript`, `yaml`, and `http`.
+
+### Fixed
+- **Raw Markdown / plain-text passthrough & CommonMark fence state machine**: `.md` / `llms.txt` (`text/markdown`, `text/plain`) responses bypass HTML conversion and spacing compression in both `--fast` and `--common` modes; a CommonMark fence state machine prevents 4-backtick or nested fences from losing indentation, and strips framework props (`theme={...}`, `expandable`, etc.) from fence info strings.
+- **Code block line breaks & indentation fidelity**: `<pre>` extraction strips gutters/copy buttons, converts `<br>` and CSS block-level line wrappers (`display: block/flex/grid/list-item/table-row`) or `raw`/`data-raw` attributes to preserved newlines/indentation, and unifies `converter.py` onto `ContentTransformer`.
+- **Nested OpenAPI schema rendering, inline spacing & ARIA UI cleanup**: bottom-up `openapi-schema__list-item` / `doc-collapse` rendering preserves nested fields; semantic whitespace injection prevents adjacent inline badge gluing (`required`/`nullable`/types); WAI-ARIA `[aria-hidden="true"]`, `.sr-only`, dialogs, action buttons, toggle `<summary>` labels, and `<article>`-first main pruning remove copy/search/nav noise; `classifier.py` catches standalone `Loading...` placeholders.
+- **Windows silent subprocesses & `install.ps1` skill escaping**: background `taskkill` / `powershell` / headless Chromium subprocesses use `CREATE_NO_WINDOW` + `SW_HIDE`, and `scripts/install.ps1` uses a single-quoted here-string (`@' ... '@`) so `` ```bash `` is no longer corrupted by PowerShell `` `b `` escape sequences.
+
+---
+
 ## [1.3.1] - 2026-11-21
 
 ### Fixed

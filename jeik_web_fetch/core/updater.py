@@ -12,6 +12,8 @@ import urllib.request
 from typing import Optional, Tuple
 from pathlib import Path
 
+from .resources import hidden_subprocess_kwargs
+
 GITHUB_REPO = os.environ.get("JEIK_REPO", "jeikl/Jeik-Web-Fetch")
 LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 
@@ -323,6 +325,7 @@ class AutoUpdater:
                 # 会在 reader 线程里抛 UnicodeDecodeError（无害但每次都刷栈）
                 encoding="utf-8",
                 errors="replace",
+                **hidden_subprocess_kwargs(),
             )
             if res.returncode == 0:
                 if direct_cli:

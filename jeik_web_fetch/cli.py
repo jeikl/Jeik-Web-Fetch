@@ -425,10 +425,15 @@ def run_pool_command(sub_args):
     for row in rows:
         last_used = row.get("last_used") or 0
         age = f"{max(0, int(now - last_used))}s ago" if last_used else "unknown"
+        lease_str = (
+            f"{row.get('leases', 0)}/{row.get('capacity', 1)}"
+            if "leases" in row
+            else ("held" if row["leased"] else "free")
+        )
         safe_print(
             f"• 端口 {row['port']:<5} {row['role']:<6} pid={row['pid']:<7} "
             f"proc={'alive' if row['alive'] else 'dead':<5} "
-            f"lease={'held' if row['leased'] else 'free':<5} "
+            f"leases={lease_str:<5} "
             f"health={row['health']:<12} idle_exit={row['idle_exit']}s last_used={age}"
         )
         safe_print(f"    profile: {row['profile']}")

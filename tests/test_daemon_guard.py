@@ -158,8 +158,9 @@ def test_idle_slot_is_reused_without_spawning(pool_dir, monkeypatch):
 
 
 def test_busy_anchor_creates_temp_slot(pool_dir, monkeypatch):
+    monkeypatch.setattr(dc, "SLOT_CONCURRENCY", 1)
     dc._write_slot(8863, os.getpid(), "anchor", dc.ANCHOR_TTL_SECS)
-    assert dc._try_lease(8863, os.getpid()) is True  # anchor 被占用
+    assert dc._try_lease(8863, os.getpid()) is True  # anchor 被占满
 
     monkeypatch.setattr(dc, "_port_is_free", lambda port: True)
     monkeypatch.setattr(dc, "_spawn_daemon", lambda port, ttl: 4243)
@@ -173,8 +174,54 @@ def test_busy_anchor_creates_temp_slot(pool_dir, monkeypatch):
     assert temp["idle_exit"] == dc.TEMP_TTL_SECS
 
 
+def test_shared_slot_reuses_anchor_across_concurrent_callers(pool_dir, monkeypatch):
+    monkeypatch.setattr(dc, "SLOT_CONCURRENCY", 4)
+    dc._write_slot(8863, os.getpid(), "anchor", dc.ANCHOR_TTL_SECS)
+    assert dc._try_lease(8863, os.getpid()) is True
+    assert dc._try_lease(8863, os.getpid()) is True
+
+    spawned = []
+    monkeypatch.setattr(dc, "_spawn_daemon", lambda *a: spawned.append(a) or 9999)
+    monkeypatch.setattr(dc, "_probe", _probe_returning("http://127.0.0.1:9527"))
+
+    assert asyncio.run(dc.borrow()) == "http://127.0.0.1:9527"
+    assert spawned == [], "同槽还有并发余量时应共享同一个 anchor Chrome"
+    assert dc.active_lease_count(8863) == 3
+
+    dc.release()
+    assert dc.active_lease_count(8863) == 2
+
+
+def test_cold_boot_coalescing_reuses_anchor_when_lock_is_held(pool_dir, monkeypatch):
+    monkeypatch.setattr(dc, "SLOT_CONCURRENCY", 4)
+    assert dc._claim_port_lock(dc.DEFAULT_DAEMON_PORT) is True
+
+    spawned = []
+    monkeypatch.setattr(dc, "_spawn_daemon", lambda *a: spawned.append(a) or 9999)
+
+    async def fake_probe(client, base):
+        return "http://127.0.0.1:9527" if base.endswith(":8863") and dc.read_slots() else None
+
+    monkeypatch.setattr(dc, "_probe", fake_probe)
+
+    async def run():
+        async def finish_boot():
+            await asyncio.sleep(0.25)
+            dc._write_slot(8863, os.getpid(), "anchor", dc.ANCHOR_TTL_SECS)
+            dc._drop_port_lock(8863)
+
+        t = asyncio.create_task(finish_boot())
+        ep = await dc.borrow()
+        await t
+        return ep
+
+    assert asyncio.run(run()) == "http://127.0.0.1:9527"
+    assert spawned == [], "兄弟进程正在拉起 anchor 时不应抢跑再拉第二个 Chrome"
+
+
 def test_pool_full_returns_none(pool_dir, monkeypatch):
     monkeypatch.setattr(dc, "POOL_MAX", 1)
+    monkeypatch.setattr(dc, "SLOT_CONCURRENCY", 1)
     dc._write_slot(8863, os.getpid(), "anchor", dc.ANCHOR_TTL_SECS)
     dc._try_lease(8863, os.getpid())
     monkeypatch.setattr(dc, "_spawn_daemon", lambda *a: 1)

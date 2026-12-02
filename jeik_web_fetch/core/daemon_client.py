@@ -36,7 +36,7 @@ from urllib.parse import urlparse
 
 import httpx
 
-from .resources import default_pool_max, process_alive
+from .resources import default_pool_max, hidden_subprocess_kwargs, process_alive
 
 DEFAULT_DAEMON_PORT = int(os.environ.get("JEIK_DAEMON_PORT", "8863"))
 ANCHOR_TTL_SECS = int(
@@ -46,6 +46,7 @@ ANCHOR_TTL_SECS = int(
 )
 TEMP_TTL_SECS = int(os.environ.get("JEIK_POOL_TEMP_TTL") or "1200")
 POOL_MAX = int(os.environ.get("JEIK_POOL_MAX") or default_pool_max())
+SLOT_CONCURRENCY = max(1, int(os.environ.get("JEIK_SLOT_CONCURRENCY") or "4"))
 LEASE_TTL_SECS = int(os.environ.get("JEIK_POOL_LEASE_TTL") or "300")
 # 长抓取期间续租：否则 300s 租约过期后会被并发调用当成空闲槽抢走
 LEASE_REFRESH_SECS = float(os.environ.get("JEIK_POOL_LEASE_REFRESH") or "60")
@@ -64,6 +65,7 @@ LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 _BORROWED_ENDPOINT: Optional[str] = None
 _BORROWED_SLOT_PORT: Optional[int] = None
+_BORROWED_LEASE_IDX: Optional[int] = None
 _ATEXIT_REGISTERED = False
 
 # 本进程拉起过的守护句柄：超时/早退时才能把进程树（含预热的 Chromium）收干净
@@ -80,7 +82,11 @@ def _kill_pid(pid: int) -> None:
         return
     try:
         if os.name == "nt":
-            subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True)
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(pid)],
+                capture_output=True,
+                **hidden_subprocess_kwargs(),
+            )
         else:
             # 守护是用 start_new_session 拉起的进程组组长，整组收掉才不会留下浏览器
             try:
@@ -206,8 +212,10 @@ def _slot_path(port: int) -> str:
     return os.path.join(SLOT_DIR, f"{port}.json")
 
 
-def _lease_path(port: int) -> str:
-    return os.path.join(LEASE_DIR, f"{port}.lease")
+def _lease_path(port: int, idx: int = 0) -> str:
+    if idx <= 0:
+        return os.path.join(LEASE_DIR, f"{port}.lease")
+    return os.path.join(LEASE_DIR, f"{port}.{idx}.lease")
 
 
 def _port_lock_path(port: int) -> str:
@@ -274,20 +282,20 @@ def _touch_slot(port: int) -> None:
 
 def _drop_slot(port: int) -> None:
     _SPAWNED.pop(port, None)
-    for path in (_slot_path(port), _lease_path(port)):
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
-
-
-# ---------------------------------------------------------------------------
-# 租约：O_CREAT|O_EXCL 抢占，进程被强杀后按过期时间回收
-# ---------------------------------------------------------------------------
-
-def _lease_alive(port: int) -> bool:
     try:
-        with open(_lease_path(port), "r", encoding="utf-8") as handle:
+        os.unlink(_slot_path(port))
+    except OSError:
+        pass
+    _release_all_leases(port)
+
+
+# ---------------------------------------------------------------------------
+# 租约：支持单槽多并发子租约 (BrowserContext 隔离)，O_CREAT|O_EXCL 原子抢占
+# ---------------------------------------------------------------------------
+
+def _lease_file_alive(path: str) -> bool:
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
             parts = handle.read().split()
     except OSError:
         return False
@@ -301,16 +309,40 @@ def _lease_alive(port: int) -> bool:
     return time.time() < expires and process_alive(pid)
 
 
-def _try_lease(port: int, holder_pid: int) -> bool:
+def _port_lease_files(port: int) -> List[str]:
     _ensure_dirs()
-    path = _lease_path(port)
+    prefix_exact = f"{port}.lease"
+    prefix_sub = f"{port}."
+    paths: List[str] = []
+    try:
+        for name in os.listdir(LEASE_DIR):
+            if name == prefix_exact or (name.startswith(prefix_sub) and name.endswith(".lease")):
+                paths.append(os.path.join(LEASE_DIR, name))
+    except OSError:
+        pass
+    return paths
+
+
+def active_lease_count(port: int) -> int:
+    return sum(1 for p in _port_lease_files(port) if _lease_file_alive(p))
+
+
+def _lease_alive(port: int, idx: Optional[int] = None) -> bool:
+    if idx is not None:
+        return _lease_file_alive(_lease_path(port, idx))
+    return any(_lease_file_alive(p) for p in _port_lease_files(port))
+
+
+def _try_acquire_lease_index(port: int, holder_pid: int, idx: int) -> bool:
+    _ensure_dirs()
+    path = _lease_path(port, idx)
     payload = f"{holder_pid} {time.time() + LEASE_TTL_SECS}"
 
-    for attempt in (1, 2):
+    for _ in (1, 2):
         try:
             fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         except FileExistsError:
-            if _lease_alive(port):
+            if _lease_file_alive(path):
                 return False
             try:
                 os.unlink(path)
@@ -328,20 +360,40 @@ def _try_lease(port: int, holder_pid: int) -> bool:
     return False
 
 
-def _release_lease(port: int) -> None:
+def _acquire_sublease(port: int, holder_pid: int) -> Optional[int]:
+    """在一个槽位内抢占一个空闲并发子租约 (0 .. SLOT_CONCURRENCY-1)。"""
+    for idx in range(max(1, SLOT_CONCURRENCY)):
+        if _try_acquire_lease_index(port, holder_pid, idx):
+            return idx
+    return None
+
+
+def _try_lease(port: int, holder_pid: int) -> bool:
+    return _acquire_sublease(port, holder_pid) is not None
+
+
+def _release_lease(port: int, idx: int = 0) -> None:
     try:
-        os.unlink(_lease_path(port))
+        os.unlink(_lease_path(port, idx))
     except OSError:
         pass
+
+
+def _release_all_leases(port: int) -> None:
+    for path in _port_lease_files(port):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
 
 
 def _lease_refresh_interval() -> float:
     return max(1.0, min(LEASE_REFRESH_SECS, LEASE_TTL_SECS / 2.0))
 
 
-def _refresh_lease(port: int, holder_pid: int) -> None:
+def _refresh_lease(port: int, holder_pid: int, idx: int = 0) -> None:
     """原子续租：先写临时文件再替换，读取方不会看到半截内容而被误判为过期。"""
-    path = _lease_path(port)
+    path = _lease_path(port, idx)
     tmp = f"{path}.tmp{os.getpid()}"
     try:
         with open(tmp, "w", encoding="utf-8") as handle:
@@ -354,7 +406,7 @@ def _refresh_lease(port: int, holder_pid: int) -> None:
             pass
 
 
-def _start_lease_heartbeat(port: int, holder_pid: int) -> None:
+def _start_lease_heartbeat(port: int, holder_pid: int, idx: int = 0) -> None:
     """借出期间持续续租，让守护的 idle watchdog 看到“还有人用”。"""
     global _LEASE_HEARTBEAT, _LEASE_STOP
     _stop_lease_heartbeat()
@@ -364,10 +416,10 @@ def _start_lease_heartbeat(port: int, holder_pid: int) -> None:
 
     def _beat() -> None:
         while not stop.wait(interval):
-            _refresh_lease(port, holder_pid)
+            _refresh_lease(port, holder_pid, idx)
 
     _LEASE_HEARTBEAT = threading.Thread(
-        target=_beat, daemon=True, name=f"jeik-lease-{port}"
+        target=_beat, daemon=True, name=f"jeik-lease-{port}-{idx}"
     )
     _LEASE_HEARTBEAT.start()
 
@@ -385,20 +437,18 @@ def _stop_lease_heartbeat() -> None:
 
 
 def release(endpoint: Optional[str] = None) -> None:
-    """归还本次借出的槽位（幂等）。
-
-    注意：租约是按**守护进程端口**（8863…）记账的，而调用方手上是 CDP 端点
-    （9527…），所以以借出时记录的槽位端口为准，不能拿 endpoint 反推。
-    """
-    global _BORROWED_SLOT_PORT, _BORROWED_ENDPOINT
+    """归还本次借出的子租约（幂等）。"""
+    global _BORROWED_SLOT_PORT, _BORROWED_ENDPOINT, _BORROWED_LEASE_IDX
     _stop_lease_heartbeat()
     port = _BORROWED_SLOT_PORT
     if port is None and endpoint:
         port = _port_from_endpoint(endpoint)
+    idx = _BORROWED_LEASE_IDX if _BORROWED_LEASE_IDX is not None else 0
     if port:
-        _release_lease(port)
+        _release_lease(port, idx)
     _BORROWED_SLOT_PORT = None
     _BORROWED_ENDPOINT = None
+    _BORROWED_LEASE_IDX = None
 
 
 def _port_from_endpoint(endpoint: Optional[str]) -> Optional[int]:
@@ -475,14 +525,22 @@ def _janitor() -> None:
         for name in os.listdir(LEASE_DIR):
             if not name.endswith(".lease"):
                 continue
-            try:
-                port = int(name.split(".")[0])
-            except ValueError:
-                continue
-            if not _lease_alive(port):
-                _release_lease(port)
+            path = os.path.join(LEASE_DIR, name)
+            if not _lease_file_alive(path):
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
     except OSError:
         pass
+
+
+def _port_lock_is_fresh(port: int) -> bool:
+    path = _port_lock_path(port)
+    try:
+        return (time.time() - os.path.getmtime(path)) <= max(SPAWN_WAIT_SECS, 5.0)
+    except OSError:
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -521,8 +579,8 @@ async def _create_slot(
         if endpoint:
             _write_slot(port, pid, role, ttl)
             _drop_port_lock(port)
-            leased = _try_lease(port, holder_pid)
-            return endpoint, port, leased
+            lease_idx = _acquire_sublease(port, holder_pid)
+            return endpoint, port, lease_idx
         await asyncio.sleep(0.2)
 
     # 启动失败必须回收自己拉起的守护（连同它预热的浏览器），否则每失败一次
@@ -532,9 +590,42 @@ async def _create_slot(
     return None
 
 
+async def _try_borrow_existing(
+    client: httpx.AsyncClient, slots: List[Dict[str, Any]], holder_pid: int
+) -> Optional[str]:
+    global _BORROWED_SLOT_PORT, _BORROWED_LEASE_IDX
+    for slot in slots:
+        try:
+            port = int(slot["port"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        pid = int(slot.get("pid") or 0)
+        if pid > 0 and not process_alive(pid):
+            _drop_slot(port)
+            continue
+        lease_idx = _acquire_sublease(port, holder_pid)
+        if lease_idx is None:
+            continue
+        endpoint = await _probe(client, f"http://127.0.0.1:{port}")
+        if endpoint:
+            _touch_slot(port)
+            _BORROWED_SLOT_PORT = port
+            _BORROWED_LEASE_IDX = lease_idx
+            _start_lease_heartbeat(port, holder_pid, lease_idx)
+            return endpoint
+        # 登记为存活但已经答不上来的槽：先把进程收掉再摘牌，
+        # 否则它就是下一个永远占着 profile / 端口的孤儿。
+        _release_lease(port, lease_idx)
+        _kill_spawned(port)
+        if pid > 0:
+            _kill_pid(pid)
+        _drop_slot(port)
+    return None
+
+
 async def borrow() -> Optional[str]:
-    """取一个空闲槽；没有就按角色新建；到上限返回 None（调用方走私有实例）。"""
-    global _BORROWED_SLOT_PORT
+    """取一个空闲并发租约；没有就按角色新建；到上限返回 None（调用方走私有实例）。"""
+    global _BORROWED_SLOT_PORT, _BORROWED_LEASE_IDX
     if os.environ.get("JEIK_NO_DAEMON_REUSE") == "1":
         return None
 
@@ -555,40 +646,35 @@ async def borrow() -> Optional[str]:
                 _write_slot(DEFAULT_DAEMON_PORT, 0, "anchor", ANCHOR_TTL_SECS)
                 slots = read_slots()
 
-        for slot in slots:
-            try:
-                port = int(slot["port"])
-            except (KeyError, TypeError, ValueError):
-                continue
-            pid = int(slot.get("pid") or 0)
-            if pid > 0 and not process_alive(pid):
-                _drop_slot(port)
-                continue
-            if not _try_lease(port, holder_pid):
-                continue
-            endpoint = await _probe(client, f"http://127.0.0.1:{port}")
-            if endpoint:
-                _touch_slot(port)
-                _BORROWED_SLOT_PORT = port
-                _start_lease_heartbeat(port, holder_pid)
-                return endpoint
-            # 登记为存活但已经答不上来的槽：先把进程收掉再摘牌，
-            # 否则它就是下一个永远占着 profile / 端口的孤儿。
-            _release_lease(port)
-            _kill_spawned(port)
-            if pid > 0:
-                _kill_pid(pid)
-            _drop_slot(port)
+        endpoint = await _try_borrow_existing(client, slots, holder_pid)
+        if endpoint:
+            return endpoint
 
         if os.environ.get("JEIK_NO_AUTO_DAEMON") == "1":
             return None
 
+        # 冷启动合并：如果 anchor (8863) 正由并发兄弟进程启动中，短暂等待它就绪并共享同一个 Chrome，
+        # 避免 N 个并发 CLI 同时起 N 个独立的 Chrome 实例导致冷启动风暴。
+        if not any(int(item.get("port") or 0) == DEFAULT_DAEMON_PORT for item in slots):
+            if _port_lock_is_fresh(DEFAULT_DAEMON_PORT):
+                deadline = time.monotonic() + SPAWN_WAIT_SECS
+                while time.monotonic() < deadline and _port_lock_is_fresh(DEFAULT_DAEMON_PORT):
+                    await asyncio.sleep(0.2)
+                    latest_slots = read_slots()
+                    if latest_slots:
+                        endpoint = await _try_borrow_existing(client, latest_slots, holder_pid)
+                        if endpoint:
+                            return endpoint
+                        if active_lease_count(DEFAULT_DAEMON_PORT) >= SLOT_CONCURRENCY:
+                            break
+
         created = await _create_slot(client, holder_pid)
         if created:
-            endpoint, port, leased = created
+            endpoint, port, lease_idx = created
             _BORROWED_SLOT_PORT = port
-            if leased:
-                _start_lease_heartbeat(port, holder_pid)
+            _BORROWED_LEASE_IDX = lease_idx
+            if lease_idx is not None:
+                _start_lease_heartbeat(port, holder_pid, lease_idx)
             return endpoint
         return None
 
@@ -617,11 +703,12 @@ async def resolve_endpoint() -> Optional[str]:
 
 
 def reset_for_tests() -> None:
-    global _BORROWED_ENDPOINT, _BORROWED_SLOT_PORT, _ATEXIT_REGISTERED, _SPAWNED
+    global _BORROWED_ENDPOINT, _BORROWED_SLOT_PORT, _BORROWED_LEASE_IDX, _ATEXIT_REGISTERED, _SPAWNED
     _stop_lease_heartbeat()
     _SPAWNED.clear()
     _BORROWED_ENDPOINT = None
     _BORROWED_SLOT_PORT = None
+    _BORROWED_LEASE_IDX = None
     _ATEXIT_REGISTERED = False
 
 
@@ -660,6 +747,8 @@ def describe_slots() -> List[Dict[str, Any]]:
             "pid": pid,
             "alive": pid <= 0 or process_alive(pid),
             "leased": _lease_alive(port),
+            "leases": active_lease_count(port),
+            "capacity": max(1, SLOT_CONCURRENCY),
             "idle_exit": slot.get("idle_exit"),
             "last_used": slot.get("last_used"),
             "health": slot_health(port),

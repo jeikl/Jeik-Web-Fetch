@@ -156,6 +156,21 @@ def process_alive(pid: int) -> bool:
     return True
 
 
+def hidden_subprocess_kwargs() -> dict:
+    """Return platform-specific subprocess kwargs that suppress console windows on Windows."""
+    if os.name != "nt":
+        return {}
+    kwargs = {}
+    create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if create_no_window:
+        kwargs["creationflags"] = create_no_window
+    startupinfo = subprocess.STARTUPINFO()
+    startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    startupinfo.wShowWindow = subprocess.SW_HIDE
+    kwargs["startupinfo"] = startupinfo
+    return kwargs
+
+
 def _reset_cache_for_tests() -> None:
     global _MEMORY_CACHE
     _MEMORY_CACHE = None

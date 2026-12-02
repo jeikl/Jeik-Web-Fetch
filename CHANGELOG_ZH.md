@@ -6,6 +6,21 @@
 
 ---
 
+## [1.4.0] - 2026-12-02
+
+### 新增 (Added)
+- **槽位多并发子租约与冷启动合并（`daemon_client.py`）**：单个浏览器槽位默认支持最多 `JEIK_SLOT_CONCURRENCY=4` 路独立 `BrowserContext` 并发租借（不再 1:1 排他锁死），并发冷启动时自动合并等待 `anchor`（`8863`）就绪，避免多进程抢跑同时拉起多个 Chrome。实测 4 路并发独立 `jeik fetch --common` 进程：冷启动总耗时由 `37.04s`（4 个 Chrome）降至 `28.87s`（1 个 Chrome），热池并发降至 `14.56s`（提速约 **2.54 倍**）。
+- **两阶段通用多 Tab / Select 切换器原地展开**：零点击展开 DOM 内隐藏的 `[role="tabpanel"]` / `.vp-code-group` 面板，并支持在原位容器内遍历 Tab / Segmented / Radio / `<select>` / `[role="combobox"]` 一维与二维组合。
+- **通用代码语言元数据与系统语言推断**：自动读取 `language-*` / `lang-*` / `highlight-*` / `brush-*` / `data-language` / `data-lang` / `data-code-lang` 并归一化别名（`c#`→`csharp`、`c++`→`cpp` 等），补充 `rust`、`c`、`cpp`、`csharp`、`typescript`、`yaml`、`http` 等保守语法推断。
+
+### 修复 (Fixed)
+- **原生 `.md` / 纯文本直通与 CommonMark 围栏状态机**：`--fast` 与 `--common` 模式命中 `text/markdown` / `text/plain` 响应时直接原样保存并仅剥离围栏框架属性（`theme={...}`、`expandable` 等），用 CommonMark 状态机替代脆弱正则切分，彻底解决 4 反引号及嵌套围栏缩进丢失问题。
+- **HTML 代码块换行与缩进还原**：`<pre>` 提取自动剥离行号/复制按钮，基于 `<br>`、CSS 块级行布局（`display: block/flex/grid/list-item/table-row`）与 `raw`/`data-raw` 属性通用还原换行与缩进，并统一 `converter.py` 复用 `ContentTransformer`。
+- **嵌套 Schema 树、内联防粘连、ARIA 噪音剥离与主体裁剪**：自底向上渲染嵌套 `openapi-schema__list-item` / `doc-collapse`，避免吞掉子字段；在非代码节点间注入语义空格/换行消除参数粘连；基于 WAI-ARIA 语义清除 `aria-hidden`、`.sr-only`、弹窗、操作按钮及纯切换提示（`显示 子属性`）；`--fast`/`--common` 统一 `<article>` 优先主体裁剪并增强 `Loading...` 骨架屏升级检测。
+- **Windows 后台子进程静默化与 `install.ps1` 转义修复**：后台 `taskkill` / `powershell` / 无头浏览器统一附加 `CREATE_NO_WINDOW` 与 `SW_HIDE`；`scripts/install.ps1` 改用单引号 here-string（`@' ... '@`），修复 `` `b `` 被转义成 `\x08` 导致技能文档变成 `` ` ash `` 的问题。
+
+---
+
 ## [1.3.1] - 2026-11-21
 
 ### 修复 (Fixed)

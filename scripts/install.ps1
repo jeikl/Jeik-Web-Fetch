@@ -1,4 +1,4 @@
-# Jeik Windows 官方纯二进制一键安装与常驻服务配置脚本 (PowerShell)
+﻿# Jeik Windows 官方纯二进制一键安装与常驻服务配置脚本 (PowerShell)
 # 支持语言选项: 默认中文 (-Language zh)，可选英文 (-Language en)
 param(
     [string]$Language = "en",
@@ -117,7 +117,7 @@ $UniversalSkillDir = Join-Path $env:USERPROFILE ".agents\skills\jeik-web-fetch"
 if (-not (Test-Path $UniversalSkillDir)) {
     New-Item -ItemType Directory -Path $UniversalSkillDir -Force | Out-Null
 }
-$SkillContent = @"
+$SkillContent = @'
 ---
 name: jeik-web-fetch
 description: "High-performance web extraction tool. Scrapes any URL (SPA, dynamic JS, anti-bot, intranet, or internet) and outputs clean structured Markdown."
@@ -139,7 +139,7 @@ jeik fetch "<URL>" --dns "https://1.1.1.1/dns-query" -j 4
 ```
 
 > Output begins with an absolute path anchor header where the full Markdown has been persisted safely to `.jeik/fetches/`.
-"@
+'@
 Set-Content -Path (Join-Path $UniversalSkillDir "SKILL.md") -Value $SkillContent -Encoding UTF8
 Write-Host ($MsgSkill -f $UniversalSkillDir) -ForegroundColor Green
 
