@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.4.1] - 2026-12-02
+
+### Fixed
+- **`scripts/install.ps1` PowerShell 5.1 `irm | iex` parser error**: removed the UTF-8 BOM (`EF BB BF`) from `scripts/install.ps1` (which PowerShell 5.1's `iex` treated as a stray token before `param(...)`, failing on `[string]$Language = "en",`), enabled TLS 1.2 explicitly, handled empty user `PATH`, and wrote `~/.agents/skills/jeik-web-fetch/SKILL.md` without BOM.
+- **`jeik upgrade` CLI self-healing & auto-reinstall**: `AutoUpdater.perform_upgrade_and_restart()` now stops running pool slots before swapping, automatically falls back to direct GitHub Release binary download & atomic installation if the online script fails or the canonical CLI binary is missing, and always repairs `SKILL.md` and Windows user `PATH` (`repair_cli_environment()`). The background daemon loop also triggers auto-reinstall if the canonical CLI binary disappears.
+
+---
+
 ## [1.4.0] - 2026-12-02
 
 ### Added

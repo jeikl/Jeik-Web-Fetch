@@ -6,6 +6,14 @@
 
 ---
 
+## [1.4.1] - 2026-12-02
+
+### 修复 (Fixed)
+- **修复 `scripts/install.ps1` 在 Windows PowerShell 5.1 下 `irm ... | iex` 报语法错误**：移除 `scripts/install.ps1` 文件头的 UTF-8 BOM（`EF BB BF`，PowerShell 5.1 `iex` 会将其识别成非法前置字符导致 `param(...)` 报错），显式开启 TLS 1.2、兼容空的用户 `PATH`，并以无 BOM UTF-8 写入 `~/.agents/skills/jeik-web-fetch/SKILL.md`。
+- **`jeik upgrade` 自动修正 CLI 与缺失自动重装**：升级前自动停止槽位池避免文件占用，若在线安装脚本失败或标准路径 CLI（如 `~/.jeik/bin/jeik.exe`）不存在，自动走直连发行包下载并原子重装；每次升级自动校验并修复 `SKILL.md` 与 Windows 用户 `PATH`（`repair_cli_environment()`），后台巡检发现标准 CLI 缺失时也会自动重装。
+
+---
+
 ## [1.4.0] - 2026-12-02
 
 ### 新增 (Added)

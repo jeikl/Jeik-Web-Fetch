@@ -182,6 +182,144 @@ class AutoUpdater:
         return f"jeik-web-fetch-linux-{arch}"
 
     @classmethod
+    def _current_asset_name(cls) -> str:
+        import platform
+
+        arch = (
+            "arm64"
+            if "arm" in platform.machine().lower() or "aarch" in platform.machine().lower()
+            else "x64"
+        )
+        return cls._fallback_asset_name(sys.platform, arch)
+
+    @classmethod
+    def canonical_cli_path(cls) -> Path:
+        home = Path.home()
+        if sys.platform.startswith("win"):
+            return home / ".jeik" / "bin" / "jeik.exe"
+        for candidate in (
+            Path("/usr/local/bin/jeik"),
+            home / ".local" / "bin" / "jeik",
+            home / ".jeik" / "bin" / "jeik",
+        ):
+            if candidate.exists() and candidate.stat().st_size > 0:
+                return candidate
+        return home / ".local" / "bin" / "jeik"
+
+    @classmethod
+    def canonical_cli_exists(cls) -> bool:
+        try:
+            p = cls.canonical_cli_path()
+            return p.is_file() and p.stat().st_size > 0
+        except OSError:
+            return False
+
+    @classmethod
+    def repair_cli_environment(cls) -> None:
+        """修复并补齐通用 Skill 文档与 Windows 用户 PATH，确保 CLI 环境完整。"""
+        skill_dir = Path.home() / ".agents" / "skills" / "jeik-web-fetch"
+        skill_path = skill_dir / "SKILL.md"
+        minimal_skill = (
+            "---\n"
+            "name: jeik-web-fetch\n"
+            'description: "High-performance web extraction tool. Scrapes any URL (SPA, dynamic JS, anti-bot, intranet, or internet) and outputs clean structured Markdown."\n'
+            "---\n\n"
+            "# Jeik Web Fetch\n\n"
+            "Run the `jeik fetch` command directly in terminal or bash:\n\n"
+            "```bash\n"
+            'jeik fetch "<URL>"\n'
+            "```\n\n"
+            "### Options (Threads & Custom DNS)\n\n"
+            "```bash\n"
+            "# Custom numeric DNS or encrypted DNS (DoH), and multi-worker concurrency\n"
+            'jeik fetch "<URL>" --dns "https://1.1.1.1/dns-query" -j 4\n'
+            "```\n\n"
+            "> Output begins with an absolute path anchor header where the full Markdown has been persisted safely to `.jeik/fetches/`.\n"
+        )
+        try:
+            needs_skill_repair = not skill_path.exists()
+            if not needs_skill_repair:
+                existing = skill_path.read_text(encoding="utf-8-sig", errors="replace")
+                if "\x08" in existing or "` ash" in existing or "```bash" not in existing:
+                    needs_skill_repair = True
+            if needs_skill_repair:
+                skill_dir.mkdir(parents=True, exist_ok=True)
+                skill_path.write_bytes(minimal_skill.encode("utf-8"))
+        except Exception:
+            pass
+
+        if sys.platform.startswith("win"):
+            bin_dir = str((Path.home() / ".jeik" / "bin").resolve())
+            try:
+                import winreg
+
+                with winreg.OpenKey(
+                    winreg.HKEY_CURRENT_USER, r"Environment", 0, winreg.KEY_READ | winreg.KEY_WRITE
+                ) as key:
+                    try:
+                        cur_path, reg_type = winreg.QueryValueEx(key, "Path")
+                    except FileNotFoundError:
+                        cur_path, reg_type = "", winreg.REG_EXPAND_SZ
+                    entries = [e.strip() for e in str(cur_path).split(";") if e.strip()]
+                    if not any(e.lower() == bin_dir.lower() for e in entries):
+                        new_path = f"{bin_dir};{cur_path}" if cur_path else bin_dir
+                        winreg.SetValueEx(key, "Path", 0, reg_type, new_path)
+            except Exception:
+                pass
+
+    @classmethod
+    def _direct_install_binary(cls, asset_url: Optional[str], direct_cli: bool = False) -> bool:
+        """直连下载发行版二进制并原子安装/重装到标准 CLI 路径（不依赖 raw.githubusercontent.com 脚本）。"""
+        url = asset_url or f"{RELEASE_LATEST_DOWNLOAD}/{cls._current_asset_name()}"
+        target = cls.canonical_cli_path()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        staged = target.with_name(target.name + ".new")
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "jeik-web-fetch-updater"})
+            with urllib.request.urlopen(req, timeout=max(GITHUB_API_TIMEOUT_SECS, 60.0), context=_ssl_context()) as resp:
+                if resp.status != 200:
+                    return False
+                data = resp.read()
+            if not data:
+                return False
+            staged.write_bytes(data)
+
+            if sys.platform.startswith("win"):
+                if not target.exists():
+                    os.replace(staged, target)
+                    return target.exists() and target.stat().st_size > 0
+                backup = target.with_name(f"{target.name}.old-{time.strftime('%Y%m%d%H%M%S')}")
+                try:
+                    os.replace(target, backup)
+                    os.replace(staged, target)
+                    return target.exists() and target.stat().st_size > 0
+                except OSError:
+                    import tempfile
+
+                    bat = Path(tempfile.gettempdir()) / "jeik-selfupdate.cmd"
+                    bat.write_text(
+                        f"@echo off\r\nping -n 4 127.0.0.1 >nul\r\nmove /Y \"{staged}\" \"{target}\"\r\n",
+                        encoding="ascii",
+                    )
+                    subprocess.Popen(["cmd.exe", "/c", str(bat)], **hidden_subprocess_kwargs())
+                    if direct_cli:
+                        print("[*] jeik.exe is currently in use; scheduled replacement right after command exit.")
+                    return True
+            else:
+                os.chmod(staged, 0o755)
+                os.replace(staged, target)
+                return target.exists() and target.stat().st_size > 0
+        except Exception as exc:
+            if direct_cli:
+                print(f"[-] Direct binary install failed: {exc}", file=sys.stderr)
+            try:
+                if staged.exists():
+                    staged.unlink()
+            except OSError:
+                pass
+            return False
+
+    @classmethod
     def _check_via_release_page(cls) -> Tuple[Optional[str], Optional[str], Optional[str]]:
         """
         完全不经过 GitHub API 的兜底探测。
@@ -281,8 +419,9 @@ class AutoUpdater:
         return bool(remote) and remote != self._last_attempted_version and self.is_newer(remote, current)
 
     def perform_upgrade_and_restart(self, direct_cli: bool = False):
-        """Wait until idle, execute the upgrade, and restart smoothly."""
+        """Wait until idle, execute the upgrade (or auto-reinstall missing CLI), and repair CLI env."""
         current_ver = self.get_current_version()
+        cli_missing = not self.canonical_cli_exists()
         remote_ver, asset_url = self.check_remote_version()
 
         if not remote_ver:
@@ -299,55 +438,73 @@ class AutoUpdater:
                 )
             return False
 
-        if not self.is_newer(remote_ver, current_ver) and not direct_cli:
+        if not self.is_newer(remote_ver, current_ver) and not cli_missing and not direct_cli:
             return False
 
         # Wait until current scraping tasks finish
         if direct_cli:
-            print(f"[*] Upgrading jeik-web-fetch: {current_ver} -> {remote_ver}...")
+            if cli_missing:
+                print(f"[*] Local CLI binary not found; installing jeik-web-fetch v{remote_ver}...")
+            else:
+                print(f"[*] Upgrading jeik-web-fetch: {current_ver} -> {remote_ver}...")
         while not self.is_idle():
             if direct_cli:
                 print("[*] Waiting for active scraping tasks to finish before applying upgrade...")
             time.sleep(1.0)
 
-        # Execute online installer script
+        # 先停掉守护槽位池，避免正在运行的 serve 进程锁住旧二进制文件
+        try:
+            from . import daemon_client
+
+            daemon_client.stop_all_slots()
+        except Exception:
+            pass
+
+        # 优先运行在线安装脚本；若脚本失败或目标 CLI 仍缺失，则自动走内置直链自愈安装
+        script_ok = False
+        script_detail = ""
         try:
             if sys.platform.startswith("win"):
                 install_cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "$env:JEIK_LANG='en'; irm https://raw.githubusercontent.com/jeikl/Jeik-Web-Fetch/main/scripts/install.ps1 | iex"]
             else:
                 install_cmd = ["/bin/bash", "-c", "export JEIK_LANG='en'; curl -fsSL https://raw.githubusercontent.com/jeikl/Jeik-Web-Fetch/main/scripts/install.sh | bash"]
-            
+
             res = subprocess.run(
                 install_cmd,
                 capture_output=True,
                 text=True,
-                # 安装脚本输出 UTF-8（含中文/emoji），Windows 默认按 GBK 解码
-                # 会在 reader 线程里抛 UnicodeDecodeError（无害但每次都刷栈）
                 encoding="utf-8",
                 errors="replace",
                 **hidden_subprocess_kwargs(),
             )
-            if res.returncode == 0:
-                if direct_cli:
-                    print(f"[✔] Upgrade complete! Successfully upgraded to v{remote_ver}.")
-                return True
-            else:
-                if direct_cli:
-                    print(f"[-] Upgrade failed (exit {res.returncode}).", file=sys.stderr)
-                    detail = (res.stderr or res.stdout or "").strip()
-                    if detail:
-                        print(detail, file=sys.stderr)
-                    if asset_url:
-                        # 安装脚本依赖 raw.githubusercontent.com，它比 API 更容易被墙；
-                        # 直接给出发行包地址，用户可手动下载替换。
-                        print(f"[*] Fallback: download the release asset directly:\n    {asset_url}", file=sys.stderr)
-                return False
-        except Exception as e:
+            script_ok = res.returncode == 0
+            if not script_ok:
+                script_detail = (res.stderr or res.stdout or "").strip()
+        except Exception as exc:
+            script_detail = str(exc)
+
+        if script_ok and self.canonical_cli_exists():
+            self.repair_cli_environment()
             if direct_cli:
-                print(f"[-] Upgrade error: {e}", file=sys.stderr)
-                if asset_url:
-                    print(f"[*] Fallback: download the release asset directly:\n    {asset_url}", file=sys.stderr)
-            return False
+                print(f"[✔] Upgrade complete! Successfully installed/upgraded to v{remote_ver}.")
+            return True
+
+        if direct_cli and script_detail:
+            print(f"[*] Installer script unavailable, falling back to direct release repair: {script_detail[:180]}")
+
+        if self._direct_install_binary(asset_url, direct_cli=direct_cli):
+            self.repair_cli_environment()
+            if direct_cli:
+                print(f"[✔] Upgrade complete! CLI repaired and updated to v{remote_ver}.")
+            return True
+
+        if direct_cli:
+            print("[-] Upgrade failed.", file=sys.stderr)
+            if script_detail:
+                print(script_detail, file=sys.stderr)
+            fallback_url = asset_url or f"{RELEASE_LATEST_DOWNLOAD}/{self._current_asset_name()}"
+            print(f"[*] Fallback: download the release asset directly:\n    {fallback_url}", file=sys.stderr)
+        return False
 
     def start_background_daemon(self):
         """Start non-blocking daemon thread to auto-check and upgrade every 10 minutes."""
@@ -363,7 +520,8 @@ class AutoUpdater:
                         break
                     current_ver = self.get_current_version()
                     remote_ver, _ = self.check_remote_version()
-                    if self._should_auto_upgrade(remote_ver, current_ver):
+                    needs_reinstall = bool(remote_ver) and not self.canonical_cli_exists() and remote_ver != self._last_attempted_version
+                    if self._should_auto_upgrade(remote_ver, current_ver) or needs_reinstall:
                         # 守护正在被 CLI 借用时不要升级：安装器会停掉 serve，
                         # 直接在别人的抓取中途把浏览器杀掉。
                         if os.environ.get("JEIK_SERVE_PORT"):

@@ -233,3 +233,61 @@ def test_background_updater_attempts_each_version_once():
     assert updater._should_auto_upgrade("1.3.0", "1.2.2") is False
     assert updater._should_auto_upgrade("1.3.1", "1.2.2") is True
     assert updater._should_auto_upgrade(None, "1.2.2") is False
+
+
+def test_install_ps1_has_no_utf8_bom_and_uses_literal_herestring():
+    """PowerShell 5.1 的 irm | iex 会因 UTF-8 BOM 把 param() 判为语法错误，且双引号 here-string 会把 `b 转义成退格符。"""
+    ps1_path = Path(__file__).resolve().parents[1] / "scripts" / "install.ps1"
+    raw = ps1_path.read_bytes()
+    assert not raw.startswith(b"\xef\xbb\xbf"), "scripts/install.ps1 不能带 UTF-8 BOM"
+    text = raw.decode("utf-8")
+    assert "$SkillContent = @'" in text
+    assert "```bash" in text
+
+
+def test_upgrade_auto_reinstalls_missing_cli_and_repairs_skill(tmp_path, monkeypatch):
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    # 预先写入一个损坏的 SKILL.md（含退格符）且本地 CLI 不存在
+    skill_dir = fake_home / ".agents" / "skills" / "jeik-web-fetch"
+    skill_dir.mkdir(parents=True)
+    skill_file = skill_dir / "SKILL.md"
+    skill_file.write_text("` ash\njeik fetch\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        AutoUpdater,
+        "check_remote_version",
+        classmethod(lambda cls: ("1.4.1", "https://example/jeik.exe")),
+    )
+    monkeypatch.setattr(
+        AutoUpdater,
+        "get_current_version",
+        classmethod(lambda cls: "1.4.1"),
+    )
+
+    # 模拟在线安装脚本失败，触发内置直链自愈重装
+    class _FailProc:
+        returncode = 1
+        stderr = "script failed"
+        stdout = ""
+
+    monkeypatch.setattr(updater_mod.subprocess, "run", lambda *a, **k: _FailProc())
+
+    class _BinResp:
+        status = 200
+        def read(self):
+            return b"FAKE-BINARY"
+        def __enter__(self):
+            return self
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(updater_mod.urllib.request, "urlopen", lambda *a, **k: _BinResp())
+
+    assert AutoUpdater().perform_upgrade_and_restart(direct_cli=True) is True
+    assert AutoUpdater.canonical_cli_exists() is True
+    repaired_skill = skill_file.read_text(encoding="utf-8")
+    assert "```bash" in repaired_skill
+    assert "\x08" not in repaired_skill and "` ash" not in repaired_skill

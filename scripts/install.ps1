@@ -1,4 +1,4 @@
-﻿# Jeik Windows 官方纯二进制一键安装与常驻服务配置脚本 (PowerShell)
+# Jeik Windows 官方纯二进制一键安装与常驻服务配置脚本 (PowerShell)
 # 支持语言选项: 默认中文 (-Language zh)，可选英文 (-Language en)
 param(
     [string]$Language = "en",
@@ -6,6 +6,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $ServicePort = 8863
 
 if ($env:JEIK_LANG) {
@@ -107,7 +108,8 @@ move /Y "$StagedExe" "$TargetExe"
 # 2. 将 .jeik\bin 添加到用户环境变量 PATH (如果尚未添加)
 $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
 if ($UserPath -notlike "*$TargetDir*") {
-    [Environment]::SetEnvironmentVariable("Path", "$TargetDir;$UserPath", "User")
+    $NewUserPath = if ([string]::IsNullOrWhiteSpace($UserPath)) { $TargetDir } else { "$TargetDir;$UserPath" }
+    [Environment]::SetEnvironmentVariable("Path", $NewUserPath, "User")
     $env:Path = "$TargetDir;$env:Path"
     Write-Host ($MsgPath -f $TargetDir) -ForegroundColor Green
 }
@@ -140,7 +142,9 @@ jeik fetch "<URL>" --dns "https://1.1.1.1/dns-query" -j 4
 
 > Output begins with an absolute path anchor header where the full Markdown has been persisted safely to `.jeik/fetches/`.
 '@
-Set-Content -Path (Join-Path $UniversalSkillDir "SKILL.md") -Value $SkillContent -Encoding UTF8
+$SkillPath = Join-Path $UniversalSkillDir "SKILL.md"
+$Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+[System.IO.File]::WriteAllText($SkillPath, $SkillContent.TrimStart("`r", "`n"), $Utf8NoBom)
 Write-Host ($MsgSkill -f $UniversalSkillDir) -ForegroundColor Green
 
 # 4. 清理旧版注册的开机自启项（不再注册）
