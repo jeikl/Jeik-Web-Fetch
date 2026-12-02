@@ -250,22 +250,27 @@ class AutoUpdater:
 
         if sys.platform.startswith("win"):
             bin_dir = str((Path.home() / ".jeik" / "bin").resolve())
-            try:
-                import winreg
+            cls._ensure_windows_user_path(bin_dir)
 
-                with winreg.OpenKey(
-                    winreg.HKEY_CURRENT_USER, r"Environment", 0, winreg.KEY_READ | winreg.KEY_WRITE
-                ) as key:
-                    try:
-                        cur_path, reg_type = winreg.QueryValueEx(key, "Path")
-                    except FileNotFoundError:
-                        cur_path, reg_type = "", winreg.REG_EXPAND_SZ
-                    entries = [e.strip() for e in str(cur_path).split(";") if e.strip()]
-                    if not any(e.lower() == bin_dir.lower() for e in entries):
-                        new_path = f"{bin_dir};{cur_path}" if cur_path else bin_dir
-                        winreg.SetValueEx(key, "Path", 0, reg_type, new_path)
-            except Exception:
-                pass
+    @classmethod
+    def _ensure_windows_user_path(cls, bin_dir: str) -> None:
+        """确保给定目录已写入当前用户的 Windows PATH（幂等）。"""
+        try:
+            import winreg
+
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER, r"Environment", 0, winreg.KEY_READ | winreg.KEY_WRITE
+            ) as key:
+                try:
+                    cur_path, reg_type = winreg.QueryValueEx(key, "Path")
+                except FileNotFoundError:
+                    cur_path, reg_type = "", winreg.REG_EXPAND_SZ
+                entries = [e.strip() for e in str(cur_path).split(";") if e.strip()]
+                if not any(e.lower() == bin_dir.lower() for e in entries):
+                    new_path = f"{bin_dir};{cur_path}" if cur_path else bin_dir
+                    winreg.SetValueEx(key, "Path", 0, reg_type, new_path)
+        except Exception:
+            pass
 
     @classmethod
     def _direct_install_binary(cls, asset_url: Optional[str], direct_cli: bool = False) -> bool:

@@ -401,3 +401,28 @@ def test_legacy_server_entrypoints_default_to_loopback():
     assert server._LOOPBACK_ORIGIN_RE.match("http://127.0.0.1:3000")
     assert server._LOOPBACK_ORIGIN_RE.match("http://localhost:8080")
     assert not server._LOOPBACK_ORIGIN_RE.match("https://evil.example")
+
+
+def test_spawn_daemon_uses_create_no_window_not_detached(monkeypatch):
+    import subprocess as sp
+
+    if os.name != "nt":
+        pytest.skip("Windows-only console suppression check")
+
+    captured = {}
+
+    class _FakeProc:
+        pid = 98765
+
+    def fake_popen(cmd, **kwargs):
+        captured.update(kwargs)
+        return _FakeProc()
+
+    monkeypatch.setattr(dc.subprocess, "Popen", fake_popen)
+    pid = dc._spawn_daemon(8863, 3600)
+
+    assert pid == 98765
+    flags = captured["creationflags"]
+    assert flags & sp.CREATE_NO_WINDOW
+    assert flags & sp.CREATE_NEW_PROCESS_GROUP
+    assert not (flags & sp.DETACHED_PROCESS)

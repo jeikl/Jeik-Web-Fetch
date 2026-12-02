@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.4.3] - 2026-12-02
+
+### Fixed
+- **Prevent blank console window flash on Windows `jeik fetch` / `jeik upgrade`**: `daemon_client._spawn_daemon()` now uses `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` (via `hidden_subprocess_kwargs()`) instead of `DETACHED_PROCESS`, ensuring PyInstaller onefile's child Python process inherits a headless kernel console rather than allocating a visible blank `conhost.exe` window.
+- **Test suite isolation on Windows**: extracted `AutoUpdater._ensure_windows_user_path()` and mocked it in `tests/test_updater_connectivity.py` so running `pytest` no longer writes temp paths to `HKCU\Environment\Path`; added `hidden_subprocess_kwargs()` to `tests/test_browser_leak.py`.
+
+---
+
 ## [1.4.2] - 2026-12-02
 
 ### Security

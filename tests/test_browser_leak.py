@@ -126,7 +126,9 @@ def test_stop_reaps_running_browser(tmp_path):
     profile.mkdir()
     script, _ = _fake_browser(tmp_path, "stop.pid")
 
-    proc = subprocess.Popen([str(script)])
+    from jeik_web_fetch.core.resources import hidden_subprocess_kwargs
+
+    proc = subprocess.Popen([str(script)], **hidden_subprocess_kwargs())
     engine.process = proc
     engine.tmp_dir = str(profile)
 

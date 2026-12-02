@@ -151,18 +151,14 @@ def _spawn_command(port: int, idle_exit: int) -> list:
 def _spawn_daemon(port: int, idle_exit: int) -> Optional[int]:
     """拉起一个分离的守护进程，返回它的 PID（失败返回 None）。"""
     command = _spawn_command(port, idle_exit)
-    kwargs = {}
+    kwargs = hidden_subprocess_kwargs()
     if os.name == "nt":
+        # 必须用 CREATE_NO_WINDOW（而非 DETACHED_PROCESS）：
+        # DETACHED_PROCESS 会让 PyInstaller 单文件子进程因无父控制台而重新分配一个
+        # 可见的空白 conhost 窗口；CREATE_NO_WINDOW 会为整棵进程树提供内核级无窗口控制台。
         kwargs["creationflags"] = (
-            subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+            kwargs.get("creationflags", 0) | subprocess.CREATE_NEW_PROCESS_GROUP
         )
-        # 双保险：DETACHED_PROCESS 本就不会分配控制台，但 PyInstaller 单文件引导器
-        # 会把自己的 STARTUPINFO 转交给真正的子进程；显式带上 SW_HIDE，确保任何
-        # 情况下都不会冒出一个挂在前台的黑色窗口。
-        startupinfo = subprocess.STARTUPINFO()
-        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-        startupinfo.wShowWindow = subprocess.SW_HIDE
-        kwargs["startupinfo"] = startupinfo
     else:
         kwargs["start_new_session"] = True
     try:

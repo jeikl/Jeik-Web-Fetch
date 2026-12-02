@@ -285,9 +285,16 @@ def test_upgrade_auto_reinstalls_missing_cli_and_repairs_skill(tmp_path, monkeyp
             return False
 
     monkeypatch.setattr(updater_mod.urllib.request, "urlopen", lambda *a, **k: _BinResp())
+    path_calls = []
+    monkeypatch.setattr(
+        AutoUpdater,
+        "_ensure_windows_user_path",
+        classmethod(lambda cls, bin_dir: path_calls.append(bin_dir)),
+    )
 
     assert AutoUpdater().perform_upgrade_and_restart(direct_cli=True) is True
     assert AutoUpdater.canonical_cli_exists() is True
+    assert path_calls == [str((fake_home / ".jeik" / "bin").resolve())]
     repaired_skill = skill_file.read_text(encoding="utf-8")
     assert "```bash" in repaired_skill
     assert "\x08" not in repaired_skill and "` ash" not in repaired_skill

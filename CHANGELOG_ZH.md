@@ -6,6 +6,14 @@
 
 ---
 
+## [1.4.3] - 2026-12-02
+
+### 修复 (Fixed)
+- **彻底解决 Windows 下 `jeik upgrade` 后执行 `jeik fetch` 弹出空白黑框的问题**：`daemon_client._spawn_daemon()` 由 `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP` 改为 `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`（复用 `hidden_subprocess_kwargs()`），避免 PyInstaller 单文件引导器拉起的子进程因无父控制台而重新分配可见的空白 `conhost.exe` 窗口。
+- **完善 Windows 测试隔离**：在 `AutoUpdater` 抽出 `_ensure_windows_user_path()` 并在 `tests/test_updater_connectivity.py` 中拦截，避免跑 `pytest` 污染真实注册表 `User PATH`；同时为 `tests/test_browser_leak.py` 补全无窗口子进程参数。
+
+---
+
 ## [1.4.2] - 2026-12-02
 
 ### 安全加固 (Security)
