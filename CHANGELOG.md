@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.4.2] - 2026-12-02
+
+### Security
+- **Default loopback binding & restricted CORS for standalone HTTP servers**: `jeik_web_fetch/fastapi_server.py` (`start_fastapi_server`) and `jeik_web_fetch/server.py` (`run_server`) now default `host` to `"127.0.0.1"` instead of `"0.0.0.0"`, and replace wildcard `*` CORS with loopback-only origin matching (`localhost`, `127.0.0.1`, `[::1]`) consistent with `jeik serve`.
+
+---
+
 ## [1.4.1] - 2026-12-02
 
 ### Fixed

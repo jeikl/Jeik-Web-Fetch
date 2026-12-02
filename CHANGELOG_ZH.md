@@ -6,6 +6,13 @@
 
 ---
 
+## [1.4.2] - 2026-12-02
+
+### 安全加固 (Security)
+- **所有独立 HTTP 入口默认仅监听本机回环并收紧 CORS**：`jeik_web_fetch/fastapi_server.py`（`start_fastapi_server`）与 `jeik_web_fetch/server.py`（`run_server`）默认 `host` 由 `"0.0.0.0"` 改为 `"127.0.0.1"`，同时将 `Access-Control-Allow-Origin: *` 收紧为仅放行本机回环来源（`localhost`、`127.0.0.1`、`[::1]`），与 `jeik serve` 保持一致。
+
+---
+
 ## [1.4.1] - 2026-12-02
 
 ### 修复 (Fixed)
