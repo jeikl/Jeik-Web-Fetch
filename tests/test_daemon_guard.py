@@ -387,3 +387,17 @@ def test_lease_heartbeat_refreshes_a_long_scrape(pool_dir, monkeypatch):
 
     time.sleep(1.3)
     assert not os.path.exists(dc._lease_path(8863)), "归还后心跳仍在写租约"
+
+
+def test_legacy_server_entrypoints_default_to_loopback():
+    import inspect
+    from jeik_web_fetch import fastapi_server, server
+
+    assert inspect.signature(fastapi_server.start_fastapi_server).parameters["host"].default == "127.0.0.1"
+    assert inspect.signature(server.run_server).parameters["host"].default == "127.0.0.1"
+
+    cors = [m for m in fastapi_server.app.user_middleware if "CORSMiddleware" in str(m.cls)]
+    assert cors and cors[0].kwargs.get("allow_origins") == []
+    assert server._LOOPBACK_ORIGIN_RE.match("http://127.0.0.1:3000")
+    assert server._LOOPBACK_ORIGIN_RE.match("http://localhost:8080")
+    assert not server._LOOPBACK_ORIGIN_RE.match("https://evil.example")

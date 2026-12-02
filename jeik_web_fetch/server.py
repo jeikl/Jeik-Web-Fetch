@@ -1,11 +1,14 @@
 import json
 import logging
+import re
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 from .fetcher import jeik_fetch
 from .fetcher import jeik_fetch as fetch
 
 logger = logging.getLogger("jeik_web_fetch.server")
+
+_LOOPBACK_ORIGIN_RE = re.compile(r"^https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$", re.IGNORECASE)
 
 class WebFetchHandler(BaseHTTPRequestHandler):
     """
@@ -14,22 +17,26 @@ class WebFetchHandler(BaseHTTPRequestHandler):
     - 提供 /scrape, /md, /health 接口
     - 兼容 Firecrawl API 数据格式
     """
+    def _send_cors_headers(self):
+        origin = (self.headers.get("Origin") or "").strip()
+        if _LOOPBACK_ORIGIN_RE.match(origin):
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Allow-Headers", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+
     def _send_json(self, status_code: int, data: dict):
         response_bytes = json.dumps(data, ensure_ascii=False).encode("utf-8")
         self.send_response(status_code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(response_bytes)))
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self._send_cors_headers()
         self.end_headers()
         self.wfile.write(response_bytes)
 
     def do_OPTIONS(self):
         self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self._send_cors_headers()
         self.end_headers()
 
     def do_GET(self):
@@ -102,7 +109,7 @@ class WebFetchHandler(BaseHTTPRequestHandler):
         # 简化访问日志
         pass
 
-def run_server(host: str = "0.0.0.0", port: int = 8863):
+def run_server(host: str = "127.0.0.1", port: int = 8863):
     server = HTTPServer((host, port), WebFetchHandler)
     print(f"[*] Jeik-Web-Fetch HTTP Server listening on http://{host}:{port}")
     try:

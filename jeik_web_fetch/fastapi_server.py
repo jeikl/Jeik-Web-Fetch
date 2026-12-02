@@ -241,10 +241,11 @@ app = FastAPI(
     lifespan=lifespan
 )
 
-# 允许跨域
+# 仅允许本机回环来源跨域，避免任意网页驱动本地未鉴权服务
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=[],
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -335,5 +336,5 @@ async def batch_scrape(req: BatchScrapeRequest):
 
     return {"success": True, "results": data}
 
-def start_fastapi_server(host: str = "0.0.0.0", port: int = 8863):
+def start_fastapi_server(host: str = "127.0.0.1", port: int = 8863):
     uvicorn.run("jeik_web_fetch.fastapi_server:app", host=host, port=port, log_level="info", access_log=False)
