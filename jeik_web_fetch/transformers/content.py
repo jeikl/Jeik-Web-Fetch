@@ -884,6 +884,36 @@ class ContentTransformer:
 
         return "\n".join(md_lines)
 
+    @staticmethod
+    def extract_download_links(downloads_data: Optional[List[Dict[str, str]]]) -> str:
+        """把浏览器端探测到的下载入口渲染为 Markdown 附录章节。"""
+        if not downloads_data:
+            return ""
+        groups: Dict[str, List[Tuple[str, str]]] = {}
+        seen_urls = set()
+        for item in downloads_data:
+            if not isinstance(item, dict):
+                continue
+            url = str(item.get("url") or "").strip()
+            if not url.startswith(("http://", "https://")) or url in seen_urls:
+                continue
+            seen_urls.add(url)
+            label = re.sub(r"\s+", " ", str(item.get("label") or "Download")).strip() or "Download"
+            label = label.replace("[", "(").replace("]", ")")
+            group = re.sub(r"\s+", " ", str(item.get("group") or "")).strip()
+            groups.setdefault(group, []).append((label, url))
+        if not groups:
+            return ""
+        lines = ["\n\n---\n\n## ⬇️ 下载链接 (Download Links)\n"]
+        for group, entries in groups.items():
+            if group:
+                lines.append(f"\n### {group}\n")
+            else:
+                lines.append("\n")
+            for label, url in entries:
+                lines.append(f"- [{label}]({url})")
+        return "\n".join(lines)
+
     @classmethod
     def extract_in_page_toc(cls, soup: BeautifulSoup) -> str:
         """从文档主体的 H2/H3 标题自动构建本页大纲目录 (In-Page Table of Contents)"""
@@ -1048,7 +1078,8 @@ class ContentTransformer:
         scenarios: Optional[List[Dict[str, str]]] = None,
         contacts_data: Optional[List[Dict[str, str]]] = None,
         footer_text: Optional[str] = None,
-        header_links: Optional[List[Dict[str, str]]] = None
+        header_links: Optional[List[Dict[str, str]]] = None,
+        downloads_data: Optional[List[Dict[str, str]]] = None
     ) -> Dict[str, Any]:
         result = {}
 
@@ -1252,6 +1283,11 @@ class ContentTransformer:
                     fence = normalize_language_name(lang) or lang.lower()
                     code_lines.append(f"\n### {lang}\n\n```{fence}\n{code}\n```\n")
                 md_text += "\n".join(code_lines)
+
+            # 浏览器端探测到的下载按钮/菜单直链
+            downloads_md = cls.extract_download_links(downloads_data)
+            if downloads_md:
+                md_text += downloads_md
 
             # 底部分页导航挂载
             if pagination_md:

@@ -18,6 +18,7 @@ import httpx
 import websockets
 
 from .models import ScrapeOptions, ScrapeResult, OutputFormat
+from .download_discovery import DISCOVER_DOWNLOADS_JS, sanitize_download_entries
 from .dns import DNSResolverConfig
 from .classifier import ContentQualityClassifier
 from .cookies import CookieHelper, default_cookie_store
@@ -760,6 +761,69 @@ class ScrapeEngine:
             return str(error_text) if error_text else None
 
     @staticmethod
+    async def _wait_for_cdp_response(ws, msg_id: int, timeout: float) -> Optional[Dict[str, Any]]:
+        """读取直到匹配的 CDP 响应，忽略中间穿插的事件广播。"""
+        deadline = time.monotonic() + max(0.5, float(timeout))
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            try:
+                raw = await asyncio.wait_for(ws.recv(), timeout=remaining)
+                msg = json.loads(raw)
+            except Exception:
+                return None
+            if msg.get("id") == msg_id:
+                return msg
+
+    async def _discover_downloads(self, ws, options: ScrapeOptions) -> List[Dict[str, str]]:
+        """浏览器模式下静默探测 JS 下载按钮/菜单直链，禁止真实下载落盘。"""
+        download_denied = False
+        try:
+            await ws.send(json.dumps({
+                "id": 201,
+                "method": "Page.setDownloadBehavior",
+                "params": {"behavior": "deny"},
+            }))
+            ack = await self._wait_for_cdp_response(ws, 201, timeout=2.0)
+            download_denied = bool(ack) and not ack.get("error")
+        except Exception:
+            pass
+        try:
+            await ws.send(json.dumps({
+                "id": 202,
+                "method": "Runtime.evaluate",
+                "params": {
+                    "expression": DISCOVER_DOWNLOADS_JS,
+                    "awaitPromise": True,
+                    "returnByValue": True,
+                },
+            }))
+            msg = await self._wait_for_cdp_response(
+                ws, 202, timeout=max(3.0, min(float(options.timeout or 15.0), 15.0))
+            )
+            if not msg:
+                return []
+            result = msg.get("result") or {}
+            if result.get("exceptionDetails"):
+                return []
+            value = (result.get("result") or {}).get("value")
+            return sanitize_download_entries(value, base_url=options.url)
+        except Exception:
+            return []
+        finally:
+            if download_denied:
+                try:
+                    await ws.send(json.dumps({
+                        "id": 203,
+                        "method": "Page.setDownloadBehavior",
+                        "params": {"behavior": "default"},
+                    }))
+                    await self._wait_for_cdp_response(ws, 203, timeout=1.5)
+                except Exception:
+                    pass
+
+    @staticmethod
     async def _create_isolated_context(cdp_base: str) -> Optional[tuple]:
         """
         在共享（守护进程）浏览器里开一个临时 BrowserContext。
@@ -847,6 +911,8 @@ class ScrapeEngine:
         should_close_tab = False
         dispose_context: Optional[str] = None
         shared_engine = False
+        downloads_data: List[Dict[str, str]] = []
+        discover_downloads = False
         t0 = time.time()
         try:
             # 统一入口再归一一次：HTTP API / SDK 可能绕过 CLI 直接构造 options。
@@ -871,6 +937,13 @@ class ScrapeEngine:
                 options.deep_explore = True
                 if options.waitFor < 3.5:
                     options.waitFor = 3.5
+            # common/complex 的浏览器渲染结束后静默探测 JS 下载按钮；
+            # 接管用户正在使用的标签页时不主动点击，避免打扰页面状态。
+            discover_downloads = (
+                options.mode in (FetchMode.COMMON, FetchMode.COMPLEX)
+                and not options.attach_tab
+                and not options.tab
+            )
 
             # 解析外部现有浏览器端点（若指定，则直接接入该运行中的浏览器实例）
             external_cdp = self._resolve_cdp_endpoint(options)
@@ -1760,6 +1833,10 @@ class ScrapeEngine:
                             raw_html = str(val)
                         break
 
+                # 5. common/complex 静默提取 JS 下载按钮/下拉菜单直链（在正文快照之后执行）
+                if discover_downloads and not raw_text_passthrough and not drift_href:
+                    downloads_data = await self._discover_downloads(ws, options)
+
             # 探索点击把页面带到了别的路由，且无法回退：宁可不交错误内容
             if drift_href:
                 return ScrapeResult(
@@ -1816,7 +1893,8 @@ class ScrapeEngine:
                 scenarios,
                 contacts_data,
                 footer_text,
-                header_links
+                header_links,
+                downloads_data
             )
 
             # 记录实际落地的 URL；探索阶段若发生路由漂移（不应再发生），这里能直接看到
@@ -1863,6 +1941,7 @@ class ScrapeEngine:
                 rawHtml=transformed.get("rawHtml"),
                 text=transformed.get("text"),
                 links=transformed.get("links"),
+                downloads=downloads_data if downloads_data else None,
                 drawers=drawers_text if drawers_text else None,
                 metadata=transformed.get("metadata", {}),
                 saved_files=saved,

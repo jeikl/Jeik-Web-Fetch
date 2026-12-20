@@ -15,7 +15,7 @@
 - **⚡ Zero Heavy Dependencies**: Operates directly on native Chromium/Chrome/Edge installed on the host. No bulky Playwright/Node.js runtimes or Docker containers required.
 - **🎯 3 Dedicated Fetch Modes**:
   - `--fast` *(Default)*: Sub-second HTTP static probe (<200ms) with zero browser overhead; automatically escalates to headless browser if an unhydrated client skeleton is detected.
-  - `--common`: Full headless Chromium execution for complex documentation, SPA rendering (React, Vue, Next.js, Nuxt), recursive folding expansion, and multi-scenario code harvesting.
+  - `--common`: Full headless Chromium execution for complex documentation, SPA rendering (React, Vue, Next.js, Nuxt), recursive folding expansion, and multi-scenario code harvesting. It also silently resolves JS-only `<button>` / dropdown desktop download actions into a trailing Download Links section.
   - `--complex`: Advanced anti-bot stealth emulation (Cloudflare Turnstile/5s challenge, CAPTCHAs, DataDome), extended settling timeouts, smooth scrolling, and seamless takeover of authenticated active browser tabs (`jeik open` / `jeik fetch --active-tab`).
 - **📚 Full-Fidelity Tech Docs & Developer Portal Harvesting**:
   - **Sidebar Navigation Tree with Absolute URL Resolution**: Automatically maps directory hierarchies, group titles, and HTTP method badges (GET/POST/PUT/DELETE) for documentation frameworks (Docusaurus, Mintlify, VitePress, DingTalk, Ant Design Tree, Ark), resolving all relative paths to absolute URLs in structured appendices.

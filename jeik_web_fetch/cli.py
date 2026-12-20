@@ -475,14 +475,14 @@ Key Features (主要能力):
 
 Core Modes (主要模式):
   --fast               [Default] Fast HTTP probe (毫秒级探针: GitHub, HTML, MD, 静态页面)
-  --common             Full headless browser (无头渲染: 动态JS文档、Docusaurus、MiMo、嵌套代码块)
+  --common             Full headless browser (无头渲染: 动态JS文档、Docusaurus、MiMo、嵌套代码块；自动探测 JS 下载按钮/下拉菜单直链)
   --complex            Anti-bot evasion (高风控对抗: 知乎、小红书、滑动验证、深度伪装探索)"""
 
     fetch_epilog = """Most Important Parameters (最主要参数速查):
   [Mode Selection (模式选择)]
     --fast             Fast probe mode (default, ~200ms output for static sites)
-    --common           Full headless browser mode (essential for dynamic JS docs & full sidebar links)
-    --complex          Confrontation mode with deep evasion, smooth scrolling, and longer settle wait
+    --common           Full headless browser mode (dynamic JS docs, full sidebar links, and silent extraction of JS-only download buttons/menus)
+    --complex          Confrontation mode with deep evasion, smoother scrolling, longer settle wait, and JS download link discovery
 
   [Performance & Concurrency (性能与并发)]
     -j, --threads      Concurrency worker count for multi-URL batch tasks (default: 4)

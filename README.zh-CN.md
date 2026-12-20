@@ -15,7 +15,7 @@
 - **⚡ 零重型外部依赖**：直接调用宿主机已安装的原生 Chromium / Chrome / Edge。无需安装笨重的 Playwright/Node.js 运行时或 Docker 容器。
 - **🎯 专设三档抓取模式分类**：
   - `--fast` *(缺省 / Default)*：毫秒级极速静态探针直出（<200ms），零内存开销；若遇未水合的客户端 SPA 骨架屏自动自愈升级。
-  - `--common`：无头浏览器完整深度渲染，专为复杂文档与前端 SPA（React、Vue、Next.js、Nuxt）设计，递归展开折叠节点并采集多语言代码用例。
+  - `--common`：无头浏览器完整深度渲染，专为复杂文档与前端 SPA（React、Vue、Next.js、Nuxt）设计，递归展开折叠节点并采集多语言代码用例；同时静默探测 JS `<button>`/下拉菜单中的桌面端下载直链，自动追加“下载链接”章节。
   - `--complex`：深度反反爬对抗与浏览器接管，穿透 Cloudflare 5秒盾/Turnstile、验证码拦截与高风控风控检测，支持一键接管真实浏览器已登录标签页（`jeik open` / `jeik fetch --active-tab`）。
 - **📚 高保真技术文档与开发者门户全量采集**：
   - **文档侧边栏树与相对路径自动绝对化**：自动识别 Docusaurus、Mintlify、VitePress、钉钉文档、Ant Design Tree、Ark 等主流文档系统的左侧目录树与接口分类，标准化 HTTP Method 标记（POST/GET/PUT/DELETE），并将所有相对链接转换为完整的绝对 HTTP/HTTPS URL，挂载为文末结构化导航附录。

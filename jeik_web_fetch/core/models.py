@@ -83,6 +83,10 @@ class ScrapeResult(BaseModel):
     rawHtml: Optional[str] = None
     text: Optional[str] = None
     links: Optional[List[Dict[str, str]]] = None
+    downloads: Optional[List[Dict[str, str]]] = Field(
+        default=None,
+        description="浏览器模式探测到的下载按钮/菜单直链（仅在 --common / --complex 下自动启用）"
+    )
     drawers: Optional[str] = Field(default=None, description="已提取的弹窗/抽屉/活动规则完整细则")
     metadata: Dict[str, Any] = Field(default_factory=dict)
     saved_files: Dict[str, str] = Field(default_factory=dict, description="已保存的本地/临时文件路径映射")
