@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.5.0] - 2026-12-20
+
+### Added
+- **Silent JS download link discovery in `--common` / `--complex`**: after the browser completes normal rendering and content extraction, it scans visible download/install controls, collects existing direct installer anchors, and probes click-driven download buttons and dropdown menus. Temporary browser-side hooks intercept `window.open`, anchor clicks, and navigations while CDP denies real file downloads, so targets are recorded without opening pages or saving binaries. Discovered URLs are deduplicated, appended to Markdown as a **Download Links** section only when present, and exposed through the structured `downloads` field on `ScrapeResult`; no extra CLI flag is required.
+
+---
+
 ## [1.4.3] - 2026-12-02
 
 ### Fixed
